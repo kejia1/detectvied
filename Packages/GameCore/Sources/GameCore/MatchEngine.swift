@@ -984,7 +984,7 @@ public actor MatchEngine {
                     name: "戏精假血包",
                     description: "「戏精狂欢」词条额外投放：可往任意物品涂抹假血！",
                     kind: "prop",
-                    location: .floor(x: (rect.minX + rect.maxX) * 0.5 + Double(idx * 18 - 9), y: (rect.minY + rect.maxY) * 0.5),
+                    location: .floor(roomId: r.id, x: (rect.minX + rect.maxX) * 0.5 + Double(idx * 18 - 9), y: (rect.minY + rect.maxY) * 0.5),
                     tags: ["fakeBlood"],
                     trueOwnerId: nil,
                     lastTouchedBy: nil,
@@ -3427,6 +3427,18 @@ public actor MatchEngine {
         }
         guard var item = items[itemId], item.location == .player(playerId: playerId) else {
             return CommandOutcome(accepted: false, message: "口袋里没有这件物品")
+        }
+        // Check if dragged directly onto a destroyStation (fireplace/incinerator) or dropOff fixture!
+        if let fixture = scenario.map.fixtures
+            .filter({ ($0.hasCapability(.destroyStation) || $0.hasCapability(.dropOff)) && hypot($0.x - worldX, $0.y - worldY) <= 68 })
+            .min(by: { hypot($0.x - worldX, $0.y - worldY) < hypot($1.x - worldX, $1.y - worldY) }) {
+            if hypot(actor.x - fixture.x, actor.y - fixture.y) <= interactRange + 36 {
+                if fixture.hasCapability(.destroyStation) {
+                    return handleBurnItem(playerId: playerId, itemId: itemId, fixtureId: fixture.id)
+                } else {
+                    return handleDeliverItem(playerId: playerId, itemId: itemId, fixtureId: fixture.id)
+                }
+            }
         }
         // Check if dragged directly onto an alive player within reach!
         if let target = players.values

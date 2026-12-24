@@ -75,7 +75,15 @@ public final class WorldScene: SKScene {
     public var onFakeShoeCover: (() -> Void)?
     public var onGhostBoo: (() -> Void)?
     public var onTossDistraction: ((Double, Double) -> Void)?
+    public var onClickPickupItem: ((String) -> Void)?
+    public var onClickTakeFromContainer: ((String, String) -> Void)?
+    public var onClickDoor: ((String, Bool) -> Void)?
+    public var onClickFixture: ((FixtureDef) -> Void)?
     public var onViewfinderChanged: ((Bool) -> Void)?
+
+    // Hover frame + physical prompt cue
+    private let hoverBoxNode = SKShapeNode()
+    private let hoverLabelNode = SKLabelNode(fontNamed: "Menlo-Bold")
 
     // Direct mouse interaction state
     public var isViewfinderActive: Bool = false {
@@ -161,6 +169,18 @@ public final class WorldScene: SKScene {
         buildPrivateGuidanceNodes()
         buildMiniMap()
         buildRainOverlay()
+
+        hoverBoxNode.strokeColor = PixelArtFactory.color(hex: "#FFD54F", alpha: 0.92)
+        hoverBoxNode.fillColor = PixelArtFactory.color(hex: "#FFD54F", alpha: 0.08)
+        hoverBoxNode.lineWidth = 1.6
+        hoverBoxNode.zPosition = 79
+        hoverBoxNode.isHidden = true
+        hoverLabelNode.fontSize = 10
+        hoverLabelNode.fontColor = PixelArtFactory.color(hex: "#FFE082")
+        hoverLabelNode.verticalAlignmentMode = .bottom
+        hoverLabelNode.position = CGPoint(x: 0, y: 20)
+        hoverBoxNode.addChild(hoverLabelNode)
+        guidanceLayer.addChild(hoverBoxNode)
 
         cameraFlashOverlay.alpha = 0
         cameraFlashOverlay.zPosition = 98
@@ -1380,7 +1400,10 @@ public final class WorldScene: SKScene {
         lastMouseWorld = pt
         if isViewfinderActive {
             viewfinderNode.position = pt
+            hoverBoxNode.isHidden = true
+            return
         }
+        updateHoverHighlight(at: pt)
     }
 
     public override func mouseDown(with event: NSEvent) {
@@ -1412,9 +1435,180 @@ public final class WorldScene: SKScene {
             return
         }
 
-        // 3. Alive: start rag-scrubbing a floor decal directly under the cursor!
+        // 3. Alive direct-click: floor item pickup (must click on the item itself!)
+        if let item = snap.items.first(where: {
+            if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - Double(pt.x), iy - Double(pt.y)) <= 28 }
+            return false
+        }) {
+            if case .floor(_, let ix, let iy) = item.location {
+                if hypot(ix - me.x, iy - me.y) <= 108 {
+                    spawnTaskSparks(at: CGPoint(x: ix, y: iy))
+                    SoundManager.shared.play(.click, volume: 0.72)
+                    onClickPickupItem?(item.id)
+                } else {
+                    pulseHighlight(at: CGPoint(x: ix, y: iy), label: "走近一点拾取")
+                }
+                return
+            }
+        }
+
+        // 4. Direct-click container to take an item out
+        if let c = scenario.map.containers.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 36 }) {
+            if let cItem = snap.items.first(where: { $0.location == .container(containerId: c.id) }) {
+                if hypot(c.x - me.x, c.y - me.y) <= 108 {
+                    spawnTaskSparks(at: CGPoint(x: c.x, y: c.y))
+                    SoundManager.shared.play(.click, volume: 0.72)
+                    onClickTakeFromContainer?(cItem.id, c.id)
+                } else {
+                    pulseHighlight(at: CGPoint(x: c.x, y: c.y), label: "走近一点拉开")
+                }
+                return
+            }
+        }
+
+        // 5. Direct-click fixture (opens tactile clock dial / breaker lever / rings bell / hints drag-to-burn)
+        if let f = scenario.map.fixtures.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 40 }) {
+            if hypot(f.x - me.x, f.y - me.y) <= 108 {
+                if f.hasCapability(.destroyStation) {
+                    pulseHighlight(at: CGPoint(x: f.x, y: f.y), label: "把道具拖到这里销毁")
+                } else if f.hasCapability(.dropOff) {
+                    pulseHighlight(at: CGPoint(x: f.x, y: f.y), label: "把道具拖到这里交付")
+                } else {
+                    SoundManager.shared.play(.click, volume: 0.75)
+                    onClickFixture?(f)
+                }
+            } else {
+                pulseHighlight(at: CGPoint(x: f.x, y: f.y), label: "走近一点操作")
+            }
+            return
+        }
+
+        // 6. Direct-click door to lock / unlock
+        if let d = scenario.map.doors.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 38 }) {
+            if hypot(d.x - me.x, d.y - me.y) <= 98 {
+                let locked = snap.doors.first(where: { $0.id == d.id })?.isLocked ?? false
+                SoundManager.shared.play(.doorRattle, volume: 0.75)
+                onClickDoor?(d.id, !locked)
+            } else {
+                pulseHighlight(at: CGPoint(x: d.x, y: d.y), label: "走近一点开关门")
+            }
+            return
+        }
+
+        // 7. Alive: start rag-scrubbing a floor decal directly under the cursor!
         scrubLastPoint = pt
         tryScrubDecal(at: pt, me: me, snap: snap, force: true)
+    }
+
+    public func pulseNearestInteractable() {
+        guard let snap = latestSnapshot, snap.phase == .freeRoam,
+              let me = snap.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive else { return }
+        if let item = snap.items.first(where: {
+            if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - me.x, iy - me.y) <= 115 }
+            return false
+        }), case .floor(_, let ix, let iy) = item.location {
+            pulseHighlight(at: CGPoint(x: ix, y: iy), label: "🖱 点击拾取【\(item.name)】")
+            return
+        }
+        if let d = snap.decals.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 115 }) {
+            pulseHighlight(at: CGPoint(x: d.x, y: d.y), label: "🧽 按住鼠标来回擦除")
+            return
+        }
+        if let c = scenario.map.containers.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 115 }),
+           snap.items.contains(where: { $0.location == .container(containerId: c.id) }) {
+            pulseHighlight(at: CGPoint(x: c.x, y: c.y), label: "🖱 点击拉开【\(c.name)】")
+            return
+        }
+        if let f = scenario.map.fixtures.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 115 }) {
+            let hint: String
+            if f.hasCapability(.clockTamper) { hint = "🖱 点击拨动挂钟" }
+            else if f.hasCapability(.powerSwitch) { hint = "🖱 点击拉开电闸" }
+            else if f.hasCapability(.destroyStation) { hint = "🔥 把道具拖到这里销毁" }
+            else if f.hasCapability(.dropOff) { hint = "📥 把道具拖到这里交付" }
+            else if f.hasCapability(.meetingBell) { hint = "🖱 点击摇响铜铃" }
+            else if f.hasCapability(.disguiseStation) { hint = "🖱 点击更换鞋套" }
+            else { hint = "🖱 点击交互" }
+            pulseHighlight(at: CGPoint(x: f.x, y: f.y), label: hint)
+            return
+        }
+        if let d = scenario.map.doors.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 105 }) {
+            pulseHighlight(at: CGPoint(x: d.x, y: d.y), label: "🖱 点击门锁开关")
+        }
+    }
+
+    public func pulseHighlight(at pt: CGPoint, label: String) {
+        let ring = SKShapeNode(circleOfRadius: 18)
+        ring.strokeColor = PixelArtFactory.color(hex: "#FFD54F", alpha: 0.95)
+        ring.fillColor = .clear
+        ring.lineWidth = 2.2
+        ring.position = pt
+        ring.zPosition = 82
+        guidanceLayer.addChild(ring)
+        ring.run(.sequence([
+            .group([.scale(to: 1.9, duration: 0.45), .fadeOut(withDuration: 0.45)]),
+            .removeFromParent()
+        ]))
+        let tip = SKLabelNode(fontNamed: "Menlo-Bold")
+        tip.text = label
+        tip.fontSize = 11
+        tip.fontColor = PixelArtFactory.color(hex: "#FFF59D")
+        tip.position = CGPoint(x: pt.x, y: pt.y + 24)
+        tip.zPosition = 83
+        guidanceLayer.addChild(tip)
+        tip.run(.sequence([
+            .group([.moveBy(x: 0, y: 14, duration: 1.25), .sequence([.wait(forDuration: 0.75), .fadeOut(withDuration: 0.5)])]),
+            .removeFromParent()
+        ]))
+    }
+
+    private func updateHoverHighlight(at pt: CGPoint) {
+        guard let snap = latestSnapshot, snap.phase == .freeRoam,
+              let me = snap.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive else {
+            hoverBoxNode.isHidden = true
+            return
+        }
+        let showBox: (CGPoint, CGFloat, String) -> Void = { pos, rad, text in
+            self.hoverBoxNode.path = CGPath(roundedRect: CGRect(x: -rad, y: -rad, width: rad * 2, height: rad * 2), cornerWidth: 6, cornerHeight: 6, transform: nil)
+            self.hoverBoxNode.position = pos
+            self.hoverLabelNode.text = text
+            self.hoverLabelNode.position = CGPoint(x: 0, y: rad + 5)
+            self.hoverBoxNode.isHidden = false
+        }
+        if let item = snap.items.first(where: {
+            if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - Double(pt.x), iy - Double(pt.y)) <= 28 }
+            return false
+        }), case .floor(_, let ix, let iy) = item.location {
+            showBox(CGPoint(x: ix, y: iy), 16, hypot(ix - me.x, iy - me.y) <= 108 ? "🖱拾取" : "走近拾取")
+            return
+        }
+        if let d = snap.decals.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 26 }) {
+            showBox(CGPoint(x: d.x, y: d.y), 16, hypot(d.x - me.x, d.y - me.y) <= 105 ? "🧽拖擦" : "走近擦")
+            return
+        }
+        if let c = scenario.map.containers.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 36 }),
+           snap.items.contains(where: { $0.location == .container(containerId: c.id) }) {
+            showBox(CGPoint(x: c.x, y: c.y), 22, "🖱拉开")
+            return
+        }
+        if let f = scenario.map.fixtures.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 40 }) {
+            let txt: String
+            if f.hasCapability(.clockTamper) { txt = "🕰点击拨表" }
+            else if f.hasCapability(.powerSwitch) { txt = "⚡️点击拉闸" }
+            else if f.hasCapability(.destroyStation) { txt = "🔥拖入销毁" }
+            else if f.hasCapability(.dropOff) { txt = "📥拖入交付" }
+            else if f.hasCapability(.meetingBell) { txt = "🔔点击摇铃" }
+            else if f.hasCapability(.disguiseStation) { txt = "👢点击鞋架" }
+            else { txt = "🖱交互" }
+            showBox(CGPoint(x: f.x, y: f.y), 24, txt)
+            return
+        }
+        if let d = scenario.map.doors.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 36 }) {
+            showBox(CGPoint(x: d.x, y: d.y), 22, "🚪开关")
+            return
+        }
+        hoverBoxNode.isHidden = true
     }
 
     public override func mouseDragged(with event: NSEvent) {

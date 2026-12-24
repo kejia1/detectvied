@@ -52,6 +52,10 @@ struct SpriteKitWorldView: NSViewRepresentable {
     let onFakeShoeCover: () -> Void
     let onGhostBoo: () -> Void
     let onTossDistraction: (Double, Double) -> Void
+    let onClickPickupItem: (String) -> Void
+    let onClickTakeFromContainer: (String, String) -> Void
+    let onClickDoor: (String, Bool) -> Void
+    let onClickFixture: (FixtureDef) -> Void
 
     func makeNSView(context: Context) -> FocusableSKView {
         let view = FocusableSKView()
@@ -95,6 +99,10 @@ struct SpriteKitWorldView: NSViewRepresentable {
         scene.onFakeShoeCover = onFakeShoeCover
         scene.onGhostBoo = onGhostBoo
         scene.onTossDistraction = onTossDistraction
+        scene.onClickPickupItem = onClickPickupItem
+        scene.onClickTakeFromContainer = onClickTakeFromContainer
+        scene.onClickDoor = onClickDoor
+        scene.onClickFixture = onClickFixture
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -310,6 +318,8 @@ struct GameContainerView: View {
     @State private var hadLastBreath: Bool = false
     @State private var smearBloodItem: EvidenceItem?
     @State private var tamperPolaroidCard: LeverageCard?
+    @State private var activeClockFixture: FixtureDef?
+    @State private var activePowerFixture: FixtureDef?
     @State private var sceneHolder = WorldSceneHolder()
     @State private var selectedGhostNoteIndex: Int = 0
     @State private var ghostSelectedRoom: String = ""
@@ -495,7 +505,23 @@ struct GameContainerView: View {
                         onProposePact: performProposePact,
                         onFakeShoeCover: performFakeShoeCover,
                         onGhostBoo: { session.send(.ghostBooNearest) },
-                        onTossDistraction: { wx, wy in session.send(.tossDistraction(worldX: wx, worldY: wy)) }
+                        onTossDistraction: { wx, wy in session.send(.tossDistraction(worldX: wx, worldY: wy)) },
+                        onClickPickupItem: { itemId in session.send(.pickupItem(itemId: itemId)) },
+                        onClickTakeFromContainer: { itemId, containerId in
+                            session.send(.takeItemFromContainer(itemId: itemId, containerId: containerId))
+                        },
+                        onClickDoor: { doorId, lock in session.send(.toggleDoor(doorId: doorId, lock: lock)) },
+                        onClickFixture: { f in
+                            if f.hasCapability(.clockTamper) {
+                                activeClockFixture = f
+                            } else if f.hasCapability(.powerSwitch) {
+                                activePowerFixture = f
+                            } else if f.hasCapability(.meetingBell) {
+                                session.send(.ringBell)
+                            } else if f.hasCapability(.disguiseStation) {
+                                session.send(.swapShoes(fixtureId: f.id))
+                            }
+                        }
                     )
 
                     // Top-Left: Compact Role & Collapsible Secret-Task Chip
@@ -648,6 +674,25 @@ struct GameContainerView: View {
                                 tamperPolaroidCard = nil
                             },
                             onCancel: { tamperPolaroidCard = nil }
+                        )
+                    } else if let clockFix = activeClockFixture {
+                        ClockTamperDialOverlay(
+                            fixtureName: clockFix.name,
+                            onCommit: {
+                                session.send(.tamperClock(fixtureId: clockFix.id))
+                                activeClockFixture = nil
+                            },
+                            onCancel: { activeClockFixture = nil }
+                        )
+                    } else if let powerFix = activePowerFixture {
+                        PowerLeverOverlay(
+                            fixtureName: powerFix.name,
+                            isBlackout: snapshot.isBlackout,
+                            onPull: {
+                                session.send(.togglePower(fixtureId: powerFix.id))
+                                activePowerFixture = nil
+                            },
+                            onCancel: { activePowerFixture = nil }
                         )
                     }
 
@@ -1180,16 +1225,17 @@ struct GameContainerView: View {
                 }
             } else {
                 keyCap("↑↓←→", "移动")
-                keyCap("F", "交互·做任务")
+                keyCap("🖱点击", "拾取/开门/拨表拉闸")
+                keyCap("🖱拖拽", "擦血/偷塞/拖进火堆")
                 Button {
                     sceneHolder.scene?.isViewfinderActive.toggle()
                 } label: {
                     keyCap("C", isViewfinderOn ? "退出取景" : "取景抓拍")
                 }
                 .buttonStyle(.plain)
+                keyCap("T", "掷石引开")
                 keyCap("Space", "躲藏")
-                keyCap("Q", "擦血·拖拽拖地")
-                keyCap("G", "偷塞·拖拽道具")
+                keyCap("F", "任务/高亮提示")
                 keyCap("M", voice.isMicMuted ? "开麦" : "闭麦")
                 keyCap("R", "开庭")
                 if me?.isKillerRevealed == true || myItems.contains(where: { $0.tags.contains("sharp") || $0.tags.contains("murderWeapon") || $0.kind == "weapon" }) {
@@ -1251,36 +1297,8 @@ struct GameContainerView: View {
             session.send(.startOrResumeTask)
             return
         }
-        // 2. Otherwise smart context interaction with nearby entity (no mouse click!)
-        if let item = snapshot.items.first(where: {
-            if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - me.x, iy - me.y) <= 84 }
-            return false
-        }) {
-            session.send(.pickupItem(itemId: item.id))
-        } else if let d = snapshot.decals.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 84 }) {
-            session.send(.wipeDecal(decalId: d.id))
-        } else if let c = scenario.map.containers.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 84 }),
-                  let cItem = snapshot.items.first(where: { $0.location == .container(containerId: c.id) }) {
-            session.send(.takeItemFromContainer(itemId: cItem.id, containerId: c.id))
-        } else if let f = scenario.map.fixtures.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 84 }) {
-            if f.hasCapability(.clockTamper) {
-                session.send(.tamperClock(fixtureId: f.id))
-            } else if f.hasCapability(.powerSwitch) {
-                session.send(.togglePower(fixtureId: f.id))
-            } else if f.hasCapability(.disguiseStation) {
-                session.send(.swapShoes(fixtureId: f.id))
-            } else if f.hasCapability(.meetingBell) {
-                session.send(.ringBell)
-            } else if f.hasCapability(.destroyStation) {
-                if let burnable = myItems.first(where: { $0.tags.contains("flammable") }) ?? myItems.first {
-                    session.send(.burnItem(itemId: burnable.id, fixtureId: f.id))
-                }
-            } else if f.hasCapability(.dropOff) {
-                if let item = myItems.first {
-                    session.send(.deliverItem(itemId: item.id, fixtureId: f.id))
-                }
-            }
-        }
+        // 2. No more autopilot F-key pickup/wipe/burn! Spotlight the nearest object so players interact physically with the mouse.
+        sceneHolder.scene?.pulseNearestInteractable()
     }
 
     private func performHideToggle() {
@@ -1605,5 +1623,144 @@ struct ReplaySummaryView: View {
         } else {
             Text("正在生成快闪回放…")
         }
+    }
+}
+
+// MARK: - Tactile Fixture Mini-Games (Direct Drag, Zero Key Autopilot!)
+
+private struct ClockTamperDialOverlay: View {
+    let fixtureName: String
+    let onCommit: () -> Void
+    let onCancel: () -> Void
+
+    @State private var handAngleDeg: Double = 0
+    @State private var totalTurnDeg: Double = 0
+    @State private var prevAngleDeg: Double? = nil
+
+    private var progress: Double { min(1.0, totalTurnDeg / 180.0) }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Text("🕰 按住拨动指针拨乱时间（\(fixtureName)）")
+                .font(.system(.callout, design: .monospaced).bold())
+                .foregroundColor(.yellow)
+            ZStack {
+                Circle()
+                    .fill(Color(red: 0.14, green: 0.11, blue: 0.08))
+                    .frame(width: 152, height: 152)
+                    .overlay(Circle().stroke(Color.yellow.opacity(0.85), lineWidth: 4))
+                Circle()
+                    .trim(from: 0, to: progress)
+                    .stroke(Color.orange, style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 164, height: 164)
+                ForEach(0..<12, id: \.self) { i in
+                    Rectangle()
+                        .fill(Color.yellow.opacity(0.6))
+                        .frame(width: 2, height: i % 3 == 0 ? 10 : 5)
+                        .offset(y: -64)
+                        .rotationEffect(.degrees(Double(i) * 30))
+                }
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.yellow)
+                    .frame(width: 5, height: 52)
+                    .offset(y: -24)
+                    .rotationEffect(.degrees(handAngleDeg))
+                Circle().fill(Color.orange).frame(width: 14, height: 14)
+            }
+            .gesture(
+                DragGesture(minimumDistance: 2)
+                    .onChanged { val in
+                        let cx: Double = 76
+                        let cy: Double = 76
+                        let ang = atan2(val.location.y - cy, val.location.x - cx) * 180.0 / .pi + 90.0
+                        if let prev = prevAngleDeg {
+                            var diff = abs(ang - prev)
+                            if diff > 180 { diff = 360 - diff }
+                            totalTurnDeg += diff
+                        }
+                        prevAngleDeg = ang
+                        handAngleDeg = ang
+                    }
+                    .onEnded { _ in
+                        prevAngleDeg = nil
+                        if totalTurnDeg >= 180 {
+                            SoundManager.shared.play(.click, volume: 0.9)
+                            onCommit()
+                        }
+                    }
+            )
+            Text(progress >= 1 ? "松手完成篡改！" : "绕表盘转动 \(Int(progress * 100))%")
+                .font(.caption2.bold())
+                .foregroundColor(progress >= 1 ? .green : .white.opacity(0.8))
+            Button("取消", action: onCancel)
+                .font(.caption2)
+                .buttonStyle(.bordered)
+        }
+        .padding(16)
+        .background(Color.black.opacity(0.90))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.yellow, lineWidth: 2))
+        .cornerRadius(12)
+        .shadow(radius: 18)
+    }
+}
+
+private struct PowerLeverOverlay: View {
+    let fixtureName: String
+    let isBlackout: Bool
+    let onPull: () -> Void
+    let onCancel: () -> Void
+
+    @State private var leverY: CGFloat = 0
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Text(isBlackout ? "⚡️ 把电闸往上推恢复供电" : "⚡️ 把电闸往下猛拉切断照明")
+                .font(.system(.callout, design: .monospaced).bold())
+                .foregroundColor(.yellow)
+            Text(fixtureName)
+                .font(.caption2)
+                .foregroundColor(.gray)
+            ZStack {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(red: 0.14, green: 0.16, blue: 0.20))
+                    .frame(width: 96, height: 150)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.gray, lineWidth: 2))
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(Color.black.opacity(0.75))
+                    .frame(width: 14, height: 112)
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isBlackout ? Color.green : Color.red)
+                    .frame(width: 64, height: 24)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.85), lineWidth: 1.5))
+                    .offset(y: (isBlackout ? 38 : -38) + leverY)
+                    .gesture(
+                        DragGesture()
+                            .onChanged { val in
+                                if isBlackout {
+                                    leverY = max(-76, min(0, val.translation.height))
+                                } else {
+                                    leverY = max(0, min(76, val.translation.height))
+                                }
+                            }
+                            .onEnded { _ in
+                                if abs(leverY) >= 56 {
+                                    SoundManager.shared.play(.doorRattle, volume: 0.92)
+                                    onPull()
+                                } else {
+                                    withAnimation(.spring()) { leverY = 0 }
+                                }
+                            }
+                    )
+            }
+            Button("取消", action: onCancel)
+                .font(.caption2)
+                .buttonStyle(.bordered)
+        }
+        .padding(16)
+        .background(Color.black.opacity(0.90))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange, lineWidth: 2))
+        .cornerRadius(12)
+        .shadow(radius: 18)
     }
 }
