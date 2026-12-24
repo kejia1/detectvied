@@ -388,6 +388,35 @@ struct GameContainerView: View {
                         .foregroundColor(.cyan)
                 }
 
+                Text("\(snapshot.entropyPhase.icon) \(snapshot.entropyPhase.displayName) \(Int(snapshot.entropyValue))")
+                    .font(.system(.caption2, design: .monospaced).bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(snapshot.entropyPhase == .meltdown ? Color.red.opacity(0.42) : (snapshot.entropyPhase == .volatile ? Color.orange.opacity(0.32) : Color.white.opacity(0.10)))
+                    .foregroundColor(snapshot.entropyPhase == .meltdown ? .yellow : .white)
+                    .cornerRadius(5)
+
+                if let me, me.status == .alive, snapshot.phase == .freeRoam {
+                    Button {
+                        session.send(.setActionUrgency(urgency: me.urgency.next))
+                    } label: {
+                        Text("\(me.urgency.icon) \(me.urgency.displayName)")
+                            .font(.system(.caption2, design: .monospaced).bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(me.urgency == .rushed ? Color.red.opacity(0.30) : (me.urgency == .stealth ? Color.mint.opacity(0.24) : Color.white.opacity(0.12)))
+                            .foregroundColor(me.urgency == .rushed ? .orange : (me.urgency == .stealth ? .mint : .white))
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+
+                    if me.stress >= 20 {
+                        Text("💓\(Int(me.stress))")
+                            .font(.system(.caption2, design: .monospaced).bold())
+                            .foregroundColor(me.stress >= 65 ? .red : .pink)
+                    }
+                }
+
                 if snapshot.isEavesdropping {
                     Text("👂 贴门偷听")
                         .font(.system(.caption2, design: .monospaced).bold())
@@ -1012,8 +1041,36 @@ struct GameContainerView: View {
     private var compactIncomingAlerts: some View {
         let pendingIncoming = snapshot.blackmailOffers.filter { $0.toPlayerId == session.localPlayerId && $0.status == "pending" }
         let pendingPacts = snapshot.secretPacts.filter { $0.targetId == session.localPlayerId && $0.status == "pending" }
+        let pendingContracts = snapshot.contracts.filter { $0.counterpartyId == session.localPlayerId && $0.status == .proposed }
 
         VStack(alignment: .trailing, spacing: 6) {
+            ForEach(pendingContracts) { contract in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("📜 \(contract.proposerName) 抵押契约（\(contract.collateralSummary)）")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.cyan)
+                    Text(contract.condition.summary)
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.yellow)
+                    HStack(spacing: 6) {
+                        Button("签署生效") {
+                            session.send(.respondContract(contractId: contract.id, accept: true))
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                        Button("拒") {
+                            session.send(.respondContract(contractId: contract.id, accept: false))
+                        }
+                        .font(.caption2)
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(8)
+                .background(Color(red: 0.05, green: 0.12, blue: 0.20).opacity(0.92))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.8), lineWidth: 1.5))
+                .cornerRadius(8)
+            }
             ForEach(pendingIncoming) { offer in
                 VStack(alignment: .leading, spacing: 4) {
                     Text("🚨 \(offer.fromPlayerName) 敲诈：\(offer.cardSummary)")

@@ -1395,4 +1395,83 @@ struct GameCoreTests {
         #expect(NightModifier.fakeBloodParty.extraFakeBloodPacks >= 2)
         #expect(NightModifier.classic.extraFakeBloodPacks == 0)
     }
+
+    @Test("ContactTransferEngine transfers traces symmetrically from higher to lower intensity and decays over time")
+    func testContactTransferEngine() {
+        let bloodyHand = [SurfaceTrace(kind: "blood", intensity: 0.9, sourceActorId: "p1", appliedAt: 10)]
+        let cleanDoor: [SurfaceTrace] = []
+        let res = ContactTransferEngine.transfer(tracesA: bloodyHand, tracesB: cleanDoor, transferRate: 0.5, now: 12)
+        #expect(res.transferredKinds.contains("blood"))
+        #expect((res.updatedB.first?.intensity ?? 0) > 0.3)
+        #expect((res.updatedA.first?.intensity ?? 1) < 0.9)
+
+        let decayed = ContactTransferEngine.decay(res.updatedB, dt: 200, decayPerSecond: 0.01)
+        #expect(decayed.isEmpty)
+    }
+
+    @Test("RiskRewardEngine trades speed for noise/trace/stress exposure across urgency stances")
+    func testRiskRewardEngine() {
+        let stealth = RiskRewardEngine.evaluate(baseDuration: 10, baseNoiseRadius: 120, urgency: .stealth, entropy: 20)
+        let rushed = RiskRewardEngine.evaluate(baseDuration: 10, baseNoiseRadius: 120, urgency: .rushed, entropy: 60)
+        #expect(rushed.speedMultiplier > stealth.speedMultiplier)
+        #expect(rushed.effectiveNoiseRadius > stealth.effectiveNoiseRadius)
+        #expect(rushed.traceTransferMultiplier > stealth.traceTransferMultiplier)
+        #expect(rushed.effectiveDuration < stealth.effectiveDuration)
+        #expect(stealth.stressDelta < 0 && rushed.stressDelta > 0)
+    }
+
+    @Test("ObservationEngine blurs facts deterministically under distance, occlusion, darkness, and entropy")
+    func testObservationEngineFiltering() {
+        let fact = WorldFact(id: "f_obs", subjectPlayerId: "p2", subjectName: "嫌疑人B", verb: .tamperedTime, roomId: "r1", roomName: "书房", displayedClockSec: 120, realClockSec: 120, isPublic: true)
+        let clear = ObservationEngine.filterFact(fact, observerId: "p1", distance: 40, isOccluded: false, isDark: false, observerStress: 0, observerCredibility: 3, entropy: 0)
+        let foggy = ObservationEngine.filterFact(fact, observerId: "p1", distance: 520, isOccluded: true, isDark: true, observerStress: 80, observerCredibility: 0, entropy: 90)
+        #expect(clear.confidence > foggy.confidence)
+        #expect(!clear.isBlurred && foggy.isBlurred)
+        #expect(foggy.subjectLabel == "模糊身影")
+        // Deterministic across repeated calls
+        let foggy2 = ObservationEngine.filterFact(fact, observerId: "p1", distance: 520, isOccluded: true, isDark: true, observerStress: 80, observerCredibility: 0, entropy: 90)
+        #expect(foggy.approxClockSec == foggy2.approxClockSec)
+    }
+
+    @Test("EntropyEngine shifts phases and global physics smoothly based on chaos events")
+    func testEntropyEngineDynamics() {
+        var e = 10.0
+        #expect(EntropyEngine.phase(for: e) == .calm)
+        e = EntropyEngine.applyEvent(.kill, to: e)
+        e = EntropyEngine.applyEvent(.blackout, to: e)
+        e = EntropyEngine.applyEvent(.contractBreach, to: e)
+        #expect(EntropyEngine.phase(for: e) == .tense || EntropyEngine.phase(for: e) == .volatile)
+        let calmMods = EntropyEngine.modifiers(for: 10)
+        let chaosMods = EntropyEngine.modifiers(for: 90)
+        #expect(chaosMods.soundMultiplier > calmMods.soundMultiplier)
+        #expect(chaosMods.suspicionGainMultiplier > calmMods.suspicionGainMultiplier)
+        #expect(chaosMods.decalDecayMultiplier < calmMods.decalDecayMultiplier)
+    }
+
+    @Test("ContractEngine automatically detects vote, accusation, and objection breaches")
+    func testContractEngineBreachSettlement() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Promiser", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Partner")
+        _ = await engine.registerPlayer(id: "p3", displayName: "Target")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p2")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p3")
+
+        _ = await engine.handleCommand(.proposeContract(counterpartyId: "p2", stakeItemId: nil, conditionKind: "voteFor", targetPlayerId: "p3"), from: "p1")
+        let snap1 = await engine.snapshot(for: "p2")
+        guard let c = snap1.contracts.first else {
+            #expect(Bool(false), "Expected proposed contract")
+            return
+        }
+        _ = await engine.handleCommand(.respondContract(contractId: c.id, accept: true), from: "p2")
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        // p1 breaks promise by voting for p2 instead of p3 -> credibility cracks from 3 to 2!
+        _ = await engine.handleCommand(.castVote(targetPlayerId: "p2"), from: "p1")
+        #expect(await engine.playerState(id: "p1")?.credibility == 2)
+        let after = await engine.snapshot(for: "p2")
+        #expect(after.contracts.first?.status == .breached)
+    }
 }
