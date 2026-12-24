@@ -975,6 +975,7 @@ public struct ReplayLog: Codable, Sendable, Equatable {
     public let highlights: [ReplayHighlight]
     public let betrayalCount: Int
     public let truthChain: [TruthChainStep]
+    public let causalSummary: [String]
 
     public init(
         matchId: String,
@@ -991,7 +992,8 @@ public struct ReplayLog: Codable, Sendable, Equatable {
         frames: [ReplayFrame],
         highlights: [ReplayHighlight],
         betrayalCount: Int,
-        truthChain: [TruthChainStep] = []
+        truthChain: [TruthChainStep] = [],
+        causalSummary: [String] = []
     ) {
         self.matchId = matchId
         self.scenarioId = scenarioId
@@ -1008,6 +1010,7 @@ public struct ReplayLog: Codable, Sendable, Equatable {
         self.highlights = highlights
         self.betrayalCount = betrayalCount
         self.truthChain = truthChain
+        self.causalSummary = causalSummary
     }
 }
 
@@ -1076,6 +1079,7 @@ public struct GameSnapshot: Codable, Sendable, Equatable {
     public let entropyPhase: EntropyPhase
     public let observedFacts: [ObservedFact]
     public let contracts: [UniversalContract]
+    public let traceSummaryByKey: [String: [String]]
     public let replay: ReplayLog?
     public let feedMessages: [String]
 }
@@ -1145,5 +1149,7 @@ public enum GameCommand: Codable, Sendable, Equatable {
     case setActionUrgency(urgency: ActionUrgency)
     case proposeContract(counterpartyId: String, stakeItemId: String?, conditionKind: String, targetPlayerId: String)
     case respondContract(contractId: String, accept: Bool)
+    case inspectEntityTraces(category: String, entityId: String)
+    case scrubEntityTraces(category: String, entityId: String)
     case returnToLobby
 }

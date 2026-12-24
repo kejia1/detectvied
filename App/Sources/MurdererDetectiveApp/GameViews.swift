@@ -328,6 +328,13 @@ struct GameContainerView: View {
     @State private var isViewfinderOn: Bool = false
     @State private var draggingPocketItem: EvidenceItem? = nil
     @State private var pocketDragLocation: CGPoint = .zero
+    @State private var showObservedFacts: Bool = false
+    @State private var showTracePanel: Bool = false
+    @State private var showContractComposer: Bool = false
+    @State private var contractCounterpartyId: String = ""
+    @State private var contractStakeItemId: String = ""
+    @State private var contractConditionKind: String = "voteFor"
+    @State private var contractTargetId: String = ""
 
     init(session: GameSessionController, snapshot: GameSnapshot, scenario: ScenarioPack) {
         self.session = session
@@ -436,6 +443,71 @@ struct GameContainerView: View {
                         .background(cd > 0 ? Color.gray.opacity(0.24) : Color.cyan.opacity(0.22))
                         .foregroundColor(cd > 0 ? .gray : .cyan)
                         .cornerRadius(5)
+
+                    if !me.traceKinds.isEmpty {
+                        Button {
+                            session.send(.scrubEntityTraces(category: "player", entityId: me.id))
+                        } label: {
+                            Text("🧬 \(me.traceKinds.joined(separator: "·")) 擦净")
+                                .font(.system(.caption2, design: .monospaced).bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Color.pink.opacity(0.30))
+                                .foregroundColor(.pink)
+                                .cornerRadius(5)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        showObservedFacts.toggle()
+                        if showObservedFacts { showTracePanel = false; showContractComposer = false }
+                    } label: {
+                        Text("👁 见闻(\(snapshot.observedFacts.count))")
+                            .font(.system(.caption2, design: .monospaced).bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(showObservedFacts ? Color.indigo.opacity(0.55) : Color.white.opacity(0.12))
+                            .foregroundColor(.white)
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+
+                    if !snapshot.traceSummaryByKey.isEmpty {
+                        Button {
+                            showTracePanel.toggle()
+                            if showTracePanel { showObservedFacts = false; showContractComposer = false }
+                        } label: {
+                            Text("🔎 痕(\(snapshot.traceSummaryByKey.count))")
+                                .font(.system(.caption2, design: .monospaced).bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(showTracePanel ? Color.red.opacity(0.45) : Color.white.opacity(0.12))
+                                .foregroundColor(.pink)
+                                .cornerRadius(5)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        showContractComposer.toggle()
+                        if showContractComposer {
+                            showObservedFacts = false
+                            showTracePanel = false
+                            let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
+                            if contractCounterpartyId.isEmpty, let first = others.first { contractCounterpartyId = first.id }
+                            if contractTargetId.isEmpty, let first = others.first { contractTargetId = first.id }
+                        }
+                    } label: {
+                        Text("📜 契约")
+                            .font(.system(.caption2, design: .monospaced).bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(showContractComposer ? Color.cyan.opacity(0.45) : Color.cyan.opacity(0.20))
+                            .foregroundColor(.cyan)
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 Spacer()
@@ -588,11 +660,22 @@ struct GameContainerView: View {
                         }
                     }
 
-                    // Top-Right: Incoming Blackmail / Pact Alert Badges
+                    // Top-Right: Incoming Blackmail / Pact / Contract Alert Badges + Universal Panels
                     VStack {
                         HStack(alignment: .top) {
                             Spacer()
-                            compactIncomingAlerts
+                            VStack(alignment: .trailing, spacing: 6) {
+                                compactIncomingAlerts
+                                if showObservedFacts {
+                                    observedFactsCard
+                                }
+                                if showTracePanel {
+                                    entityTracePanelCard
+                                }
+                                if showContractComposer, let me {
+                                    contractComposerCard(me: me)
+                                }
+                            }
                         }
                         Spacer()
                     }
@@ -1127,7 +1210,7 @@ struct GameContainerView: View {
                 .cornerRadius(8)
             }
 
-            if pendingIncoming.isEmpty && pendingPacts.isEmpty, let latest = snapshot.feedMessages.last {
+            if pendingIncoming.isEmpty && pendingPacts.isEmpty && pendingContracts.isEmpty, let latest = snapshot.feedMessages.last {
                 Text(latest)
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundColor(.white.opacity(0.75))
@@ -1138,6 +1221,169 @@ struct GameContainerView: View {
                     .allowsHitTesting(false)
             }
         }
+    }
+
+    @ViewBuilder
+    private var observedFactsCard: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("👁 主观见闻（受距离/遮挡/压力/熵值失真）")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.indigo)
+                Spacer()
+                Button("×") { showObservedFacts = false }
+                    .font(.caption.bold())
+                    .buttonStyle(.plain)
+                    .foregroundColor(.gray)
+            }
+            if snapshot.observedFacts.isEmpty {
+                Text("暂未察觉到异常动静。")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.gray)
+            } else {
+                ForEach(snapshot.observedFacts.reversed()) { obs in
+                    HStack(spacing: 4) {
+                        Text(obs.isBlurred ? "🌫" : "👁")
+                            .font(.system(size: 10))
+                        Text("[\(formatClock(obs.approxClockSec))] \(obs.subjectLabel)在\(obs.roomLabel)\(obs.verbLabel)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundColor(obs.isBlurred ? .gray : .white)
+                            .lineLimit(2)
+                        Spacer()
+                        Text("\(Int((obs.confidence * 100).rounded()))%")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(obs.confidence >= 0.7 ? .mint : (obs.confidence >= 0.45 ? .yellow : .pink))
+                    }
+                }
+            }
+        }
+        .frame(width: 286)
+        .padding(8)
+        .background(Color(red: 0.06, green: 0.07, blue: 0.14).opacity(0.93))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.indigo.opacity(0.75), lineWidth: 1.2))
+        .cornerRadius(8)
+    }
+
+    @ViewBuilder
+    private var entityTracePanelCard: some View {
+        let sortedKeys = snapshot.traceSummaryByKey.keys.sorted()
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("🔎 实体残留痕迹")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.pink)
+                Spacer()
+                Button("×") { showTracePanel = false }
+                    .font(.caption.bold())
+                    .buttonStyle(.plain)
+                    .foregroundColor(.gray)
+            }
+            ForEach(sortedKeys.prefix(6), id: \.self) { key in
+                let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
+                let cat = parts.first ?? "entity"
+                let eid = parts.count > 1 ? parts[1] : key
+                let label = traceDisplayLabel(category: cat, entityId: eid)
+                let badges = (snapshot.traceSummaryByKey[key] ?? []).joined(separator: "·")
+                HStack(spacing: 4) {
+                    Text("\(label)：\(badges)")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("查验") {
+                        session.send(.inspectEntityTraces(category: cat, entityId: eid))
+                    }
+                    .font(.system(size: 8.5, weight: .bold))
+                    .buttonStyle(.bordered)
+                    Button("擦净") {
+                        session.send(.scrubEntityTraces(category: cat, entityId: eid))
+                    }
+                    .font(.system(size: 8.5, weight: .bold))
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+        .frame(width: 286)
+        .padding(8)
+        .background(Color(red: 0.14, green: 0.05, blue: 0.08).opacity(0.93))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.pink.opacity(0.75), lineWidth: 1.2))
+        .cornerRadius(8)
+    }
+
+    private func traceDisplayLabel(category: String, entityId: String) -> String {
+        switch category {
+        case "player": return snapshot.players.first(where: { $0.id == entityId })?.displayName ?? entityId
+        case "item": return snapshot.items.first(where: { $0.id == entityId })?.name ?? entityId
+        case "door": return "门(\(entityId))"
+        case "container": return scenario.map.containers.first(where: { $0.id == entityId })?.name ?? entityId
+        case "fixture": return scenario.map.fixtures.first(where: { $0.id == entityId })?.name ?? entityId
+        default: return entityId
+        }
+    }
+
+    @ViewBuilder
+    private func contractComposerCard(me: PlayerView) -> some View {
+        let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("📜 发起抵押契约")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(.cyan)
+                Spacer()
+                Button("×") { showContractComposer = false }
+                    .font(.caption.bold())
+                    .buttonStyle(.plain)
+                    .foregroundColor(.gray)
+            }
+            if others.isEmpty {
+                Text("暂无可签约对象。")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.gray)
+            } else {
+                HStack(spacing: 4) {
+                    Text("对象:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractCounterpartyId) {
+                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("抵押:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractStakeItemId) {
+                        Text("1★ 信用").tag("")
+                        ForEach(myItems) { it in Text(it.name).tag(it.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("承诺:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractConditionKind) {
+                        Text("投票给目标").tag("voteFor")
+                        Text("不指控目标").tag("doNotAccuse")
+                        Text("不反对目标").tag("doNotObject")
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("目标:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractTargetId) {
+                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                Button("发出契约") {
+                    let partner = contractCounterpartyId.isEmpty ? (others.first?.id ?? "") : contractCounterpartyId
+                    let target = contractTargetId.isEmpty ? partner : contractTargetId
+                    let stake: String? = contractStakeItemId.isEmpty ? nil : contractStakeItemId
+                    session.send(.proposeContract(counterpartyId: partner, stakeItemId: stake, conditionKind: contractConditionKind, targetPlayerId: target))
+                    showContractComposer = false
+                }
+                .font(.caption2.bold())
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+            }
+        }
+        .frame(width: 248)
+        .padding(8)
+        .background(Color(red: 0.04, green: 0.11, blue: 0.17).opacity(0.95))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.85), lineWidth: 1.3))
+        .cornerRadius(8)
     }
 
     @ViewBuilder
@@ -1578,6 +1824,18 @@ struct ReplaySummaryView: View {
                                 }
                             }
                             .frame(maxHeight: 115)
+                        }
+
+                        if !replay.causalSummary.isEmpty {
+                            Divider()
+                            Text("🧭 系统因果复盘").font(.caption.bold()).foregroundColor(.mint)
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(replay.causalSummary, id: \.self) { note in
+                                    Text(note)
+                                        .font(.caption2.bold())
+                                        .foregroundColor(.white.opacity(0.92))
+                                }
+                            }
                         }
 
                         if !replay.policeCharges.isEmpty {

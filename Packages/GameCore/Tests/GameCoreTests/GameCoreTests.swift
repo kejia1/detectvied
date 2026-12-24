@@ -1474,4 +1474,141 @@ struct GameCoreTests {
         let after = await engine.snapshot(for: "p2")
         #expect(after.contracts.first?.status == .breached)
     }
+
+    @Test("Entity trace inspect/scrub enforces proximity, blocks fog-of-war leaks, and clears residues cleanly")
+    func testEntityTraceInspectAndScrubLoop() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "A", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "B")
+        _ = await engine.registerPlayer(id: "p3", displayName: "C")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p3")
+
+        // Pick up a clean floor item using its initial floor coordinates, then smear fake blood to create real traces
+        let cleanFloor = pack.map.items.compactMap { def -> (id: String, x: Double, y: Double)? in
+            guard !def.tags.contains("murderWeapon"), !def.tags.contains("bloody"),
+                  case .floor(_, let x, let y) = def.initialLocation else { return nil }
+            return (def.id, x, y)
+        }.first
+        guard let floorItem = cleanFloor else {
+            #expect(Bool(false), "Expected at least one clean floor item in scenario")
+            return
+        }
+        _ = await engine.handleCommand(.setPosition(x: floorItem.x, y: floorItem.y, facingAngle: 0), from: "p1")
+        let picked = await engine.handleCommand(.pickupItem(itemId: floorItem.id), from: "p1")
+        #expect(picked.accepted)
+        let smeared = await engine.handleCommand(.smearFakeBlood(itemId: floorItem.id, overApplied: false), from: "p1")
+        #expect(smeared.accepted)
+
+        // Move p2 far away from p1: fog-of-war must hide p1's trace AND reject remote inspect/scrub!
+        _ = await engine.handleCommand(.setPosition(x: pack.map.worldWidth - 60, y: pack.map.worldHeight - 60, facingAngle: 0), from: "p2")
+        let p1Snap = await engine.snapshot(for: "p1")
+        let p2Snap = await engine.snapshot(for: "p2")
+        #expect(p1Snap.traceSummaryByKey["player:p1"] != nil)
+        #expect(p2Snap.traceSummaryByKey["player:p1"] == nil)
+
+        let remoteInspect = await engine.handleCommand(.inspectEntityTraces(category: "player", entityId: "p1"), from: "p2")
+        #expect(!remoteInspect.accepted)
+        let remoteScrub = await engine.handleCommand(.scrubEntityTraces(category: "player", entityId: "p1"), from: "p2")
+        #expect(!remoteScrub.accepted)
+
+        // Self inspect & scrub succeeds and removes trace from snapshot
+        let selfInspect = await engine.handleCommand(.inspectEntityTraces(category: "player", entityId: "p1"), from: "p1")
+        #expect(selfInspect.accepted)
+        let selfScrub = await engine.handleCommand(.scrubEntityTraces(category: "player", entityId: "p1"), from: "p1")
+        #expect(selfScrub.accepted)
+        #expect(await engine.snapshot(for: "p1").traceSummaryByKey["player:p1"] == nil)
+    }
+
+    @Test("Contract proposal rejects duplicates/double-stakes/0-star stakes and fulfills unbreached round promises")
+    func testContractValidationAndRoundtableFulfillment() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "A", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "B")
+        _ = await engine.registerPlayer(id: "p3", displayName: "C")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p2")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p3")
+
+        let first = await engine.handleCommand(.proposeContract(counterpartyId: "p2", stakeItemId: nil, conditionKind: "doNotAccuse", targetPlayerId: "p3"), from: "p1")
+        #expect(first.accepted)
+        let dup = await engine.handleCommand(.proposeContract(counterpartyId: "p2", stakeItemId: nil, conditionKind: "doNotAccuse", targetPlayerId: "p3"), from: "p1")
+        #expect(!dup.accepted)
+
+        guard let cid = await engine.snapshot(for: "p2").contracts.first?.id else {
+            #expect(Bool(false), "Expected proposed contract")
+            return
+        }
+        _ = await engine.handleCommand(.respondContract(contractId: cid, accept: true), from: "p2")
+
+        // Double-staking the same carried item must be rejected
+        let stakeFloor = pack.map.items.compactMap { def -> (id: String, x: Double, y: Double)? in
+            guard case .floor(_, let x, let y) = def.initialLocation else { return nil }
+            return (def.id, x, y)
+        }.first
+        guard let item = stakeFloor else {
+            #expect(Bool(false), "Expected at least one floor item in scenario")
+            return
+        }
+        _ = await engine.handleCommand(.setPosition(x: item.x, y: item.y, facingAngle: 0), from: "p1")
+        _ = await engine.handleCommand(.pickupItem(itemId: item.id), from: "p1")
+        let stake1 = await engine.handleCommand(.proposeContract(counterpartyId: "p3", stakeItemId: item.id, conditionKind: "doNotObject", targetPlayerId: "p2"), from: "p1")
+        #expect(stake1.accepted)
+        let stake2 = await engine.handleCommand(.proposeContract(counterpartyId: "p2", stakeItemId: item.id, conditionKind: "voteFor", targetPlayerId: "p3"), from: "p1")
+        #expect(!stake2.accepted)
+
+        // Complete a clean roundtable without accusing p3 -> doNotAccuse settles as .fulfilled
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: "skip"), from: "p1")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: "skip"), from: "p2")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: "skip"), from: "p3")
+        let settled = await engine.snapshot(for: "p1").contracts.first(where: { $0.id == cid })
+        #expect(settled?.status == .fulfilled)
+    }
+
+    @Test("Causal replay summary is generated at match conclusion with entropy, trace, distortion, and contract entries")
+    func testEntropyAndCausalReplaySummary() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "A", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "B")
+        _ = await engine.registerPlayer(id: "p3", displayName: "C")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p2")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p3")
+
+        _ = await engine.handleCommand(.setActionUrgency(urgency: .rushed), from: "p1")
+        _ = await engine.handleCommand(.tossDistraction(worldX: 160, worldY: 160), from: "p1")
+        let preVoteEntropy = await engine.snapshot(for: "p1").entropyValue
+        #expect(preVoteEntropy > 10.0)
+
+        // Vote out whoever is the killer so match cleanly concludes to replaySummary
+        var killerId = "p1"
+        for pid in ["p1", "p2", "p3"] {
+            if await engine.playerState(id: pid)?.isKiller == true {
+                killerId = pid
+                break
+            }
+        }
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: killerId), from: "p1")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: killerId), from: "p2")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: killerId), from: "p3")
+
+        let endSnap = await engine.snapshot(for: "p1")
+        #expect(endSnap.phase == .replaySummary)
+        guard let replay = endSnap.replay else {
+            #expect(Bool(false), "Expected replay log at match conclusion")
+            return
+        }
+        #expect(replay.causalSummary.count == 4)
+        #expect(replay.causalSummary[0].contains("峰值熵值"))
+        #expect(replay.causalSummary[3].contains("契约博弈"))
+    }
 }

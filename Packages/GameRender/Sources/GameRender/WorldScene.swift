@@ -63,6 +63,8 @@ public final class WorldScene: SKScene {
     private var prevTaskProgress: Double = 0
     private var wasSpooked = false
     private let cameraFlashOverlay = SKSpriteNode(color: .white, size: CGSize(width: 2400, height: 1800))
+    private let entropyMoodOverlay = SKSpriteNode(color: SKColor(calibratedRed: 0.65, green: 0.14, blue: 0.08, alpha: 1.0), size: CGSize(width: 2400, height: 1800))
+    private let stressPulseOverlay = SKSpriteNode(color: SKColor(calibratedRed: 0.85, green: 0.08, blue: 0.18, alpha: 1.0), size: CGSize(width: 2400, height: 1800))
 
     public var onSnapPhoto: (() -> Void)?
     public var onSnapPhotoAimed: ((Double, Double) -> Void)?
@@ -185,6 +187,14 @@ public final class WorldScene: SKScene {
         cameraFlashOverlay.alpha = 0
         cameraFlashOverlay.zPosition = 98
         worldCamera.addChild(cameraFlashOverlay)
+
+        entropyMoodOverlay.alpha = 0
+        entropyMoodOverlay.zPosition = 90
+        worldCamera.addChild(entropyMoodOverlay)
+
+        stressPulseOverlay.alpha = 0
+        stressPulseOverlay.zPosition = 91
+        worldCamera.addChild(stressPulseOverlay)
 
         fogShapeNode.strokeColor = .clear
         fogShapeNode.fillColor = NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.06, alpha: 0.78)
@@ -419,6 +429,22 @@ public final class WorldScene: SKScene {
         syncSoundRipples(snapshot.soundRipples, matchTime: snapshot.matchTime)
         syncAllyBloodline(snapshot: snapshot)
         syncSilhouettes(snapshot.silhouettes, isFlash: snapshot.isLightningFlash)
+        // Universal visual atmosphere for match entropy & local player stress
+        let entTargetAlpha: CGFloat
+        switch snapshot.entropyPhase {
+        case .calm: entTargetAlpha = 0.0
+        case .tense: entTargetAlpha = 0.04
+        case .volatile: entTargetAlpha = 0.10
+        case .meltdown: entTargetAlpha = 0.16 + 0.04 * CGFloat(sin(snapshot.matchTime * 5.0))
+        }
+        entropyMoodOverlay.alpha = entTargetAlpha
+        let myStress = snapshot.players.first(where: { $0.id == localPlayerId })?.stress ?? 0
+        if myStress >= 55 {
+            let intensity = CGFloat(min(1.0, (myStress - 55.0) / 45.0))
+            stressPulseOverlay.alpha = (0.06 + 0.07 * intensity) * (0.65 + 0.35 * CGFloat(abs(sin(snapshot.matchTime * 6.5))))
+        } else {
+            stressPulseOverlay.alpha = 0
+        }
         updateFog(snapshot: snapshot)
         updatePrivateGuidanceAndPrompt(snapshot: snapshot)
         updateMiniMap(snapshot: snapshot)
@@ -900,10 +926,14 @@ public final class WorldScene: SKScene {
     }
 
     private func syncDoors(_ states: [DoorState]) {
+        let traceKeys = latestSnapshot?.traceSummaryByKey ?? [:]
         for ds in states {
             guard let node = doorNodes[ds.id] else { continue }
+            let isDirty = traceKeys["door:\(ds.id)"] != nil
             if ds.isLocked {
                 node.color = PixelArtFactory.color(hex: "#C62828", alpha: 0.92)
+            } else if isDirty {
+                node.color = PixelArtFactory.color(hex: "#AD1457", alpha: 0.65)
             } else {
                 node.color = PixelArtFactory.color(hex: "#6B543E", alpha: 0.25)
             }
@@ -1052,25 +1082,42 @@ public final class WorldScene: SKScene {
     }
 
     private func syncItems(_ items: [EvidenceItem]) {
+        let traceKeys = latestSnapshot?.traceSummaryByKey ?? [:]
         var activeFloorIDs = Set<String>()
         for item in items {
             guard case .floor(_, let x, let y) = item.location else { continue }
             activeFloorIDs.insert(item.id)
+            let node: SKSpriteNode
             if let existing = itemNodes[item.id] {
                 existing.position = CGPoint(x: x, y: y)
                 existing.isHidden = false
+                node = existing
             } else {
-                let node = SKSpriteNode(texture: PixelArtFactory.makeItemTexture(colorHex: item.colorHex, kind: item.kind))
-                node.size = CGSize(width: 18, height: 18)
-                node.position = CGPoint(x: x, y: y)
-                node.zPosition = 16
+                let created = SKSpriteNode(texture: PixelArtFactory.makeItemTexture(colorHex: item.colorHex, kind: item.kind))
+                created.size = CGSize(width: 18, height: 18)
+                created.position = CGPoint(x: x, y: y)
+                created.zPosition = 16
                 let pulse = SKAction.repeatForever(.sequence([
                     .scale(to: 1.12, duration: 0.55),
                     .scale(to: 0.96, duration: 0.55)
                 ]))
-                node.run(pulse)
-                itemLayer.addChild(node)
-                itemNodes[item.id] = node
+                created.run(pulse)
+                itemLayer.addChild(created)
+                itemNodes[item.id] = created
+                node = created
+            }
+            let isDirty = traceKeys["item:\(item.id)"] != nil
+            let existingHalo = node.childNode(withName: "traceHalo")
+            if isDirty && existingHalo == nil {
+                let halo = SKShapeNode(circleOfRadius: 12)
+                halo.name = "traceHalo"
+                halo.strokeColor = PixelArtFactory.color(hex: "#F48FB1", alpha: 0.9)
+                halo.lineWidth = 1.6
+                halo.fillColor = .clear
+                halo.zPosition = -1
+                node.addChild(halo)
+            } else {
+                existingHalo?.isHidden = !isDirty
             }
         }
         for (id, node) in itemNodes where !activeFloorIDs.contains(id) {
@@ -1123,6 +1170,13 @@ public final class WorldScene: SKScene {
                 panicLabel.position = CGPoint(x: 0, y: 36)
                 panicLabel.isHidden = true
                 container.addChild(panicLabel)
+
+                let traceDot = SKLabelNode(text: "🧬")
+                traceDot.name = "traceDot"
+                traceDot.fontSize = 9
+                traceDot.position = CGPoint(x: 16, y: 14)
+                traceDot.isHidden = true
+                container.addChild(traceDot)
 
                 actorLayer.addChild(container)
                 actorNodes[p.id] = container
@@ -1188,6 +1242,10 @@ public final class WorldScene: SKScene {
                 if p.isPanicking {
                     panic.position = CGPoint(x: CGFloat.random(in: -3...3), y: 36 + CGFloat.random(in: 0...4))
                 }
+            }
+
+            if let traceDot = container.childNode(withName: "traceDot") as? SKLabelNode {
+                traceDot.isHidden = p.traceKinds.isEmpty || (isBlackout && p.id != localPlayerId)
             }
 
             if let label = container.childNode(withName: "label") as? SKLabelNode {

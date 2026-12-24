@@ -41,6 +41,12 @@ struct RoundtableCanvasView: View {
     @State private var showLinkFlash: Bool = false
     @State private var lastSeenRedemptionSeq: Int = 0
     @State private var showRedemptionFlash: Bool = false
+    @State private var showObservedFacts: Bool = false
+    @State private var showContractComposer: Bool = false
+    @State private var contractCounterpartyId: String = ""
+    @State private var contractStakeItemId: String = ""
+    @State private var contractConditionKind: String = "voteFor"
+    @State private var contractTargetId: String = ""
 
     init(session: GameSessionController, snapshot: GameSnapshot, scenario: ScenarioPack) {
         self.session = session
@@ -135,6 +141,25 @@ struct RoundtableCanvasView: View {
                     }
                     .padding(.bottom, 12)
                     .padding(.horizontal, 16)
+                }
+
+                // Top-Right Court Panels: Incoming Contracts, Observed Facts & Contract Composer
+                VStack {
+                    HStack {
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 6) {
+                            roundtableIncomingContracts
+                            if showObservedFacts {
+                                roundtableObservedFactsCard
+                            }
+                            if showContractComposer, let me {
+                                roundtableContractComposer(me: me)
+                            }
+                        }
+                    }
+                    .padding(.top, 56)
+                    .padding(.trailing, 14)
+                    Spacer()
                 }
 
                 // Floating Dragged Card Preview
@@ -318,6 +343,38 @@ struct RoundtableCanvasView: View {
                 .font(.caption2.bold())
                 .foregroundColor(.white.opacity(0.75))
             Spacer()
+            Text("\(snapshot.entropyPhase.icon) \(snapshot.entropyPhase.displayName) \(Int(snapshot.entropyValue))")
+                .font(.system(.caption2, design: .monospaced).bold())
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(snapshot.entropyPhase == .meltdown ? Color.red.opacity(0.42) : (snapshot.entropyPhase == .volatile ? Color.orange.opacity(0.32) : Color.white.opacity(0.10)))
+                .foregroundColor(snapshot.entropyPhase == .meltdown ? .yellow : .white)
+                .cornerRadius(5)
+            Button {
+                showObservedFacts.toggle()
+                if showObservedFacts { showContractComposer = false }
+            } label: {
+                Text("👁 见闻(\(snapshot.observedFacts.count))")
+            }
+            .buttonStyle(.bordered)
+            .font(.caption2.bold())
+            if let me, me.status == .alive {
+                let pendingCount = snapshot.contracts.filter { $0.counterpartyId == me.id && $0.status == .proposed }.count
+                Button {
+                    showContractComposer.toggle()
+                    if showContractComposer {
+                        showObservedFacts = false
+                        let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
+                        if contractCounterpartyId.isEmpty, let first = others.first { contractCounterpartyId = first.id }
+                        if contractTargetId.isEmpty, let first = others.first { contractTargetId = first.id }
+                    }
+                } label: {
+                    Text(pendingCount > 0 ? "📜 契约(\(pendingCount))" : "📜 契约")
+                }
+                .buttonStyle(.bordered)
+                .tint(.cyan)
+                .font(.caption2.bold())
+            }
             Button { sound.toggleEnabled() } label: {
                 Image(systemName: sound.isEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
             }
@@ -332,6 +389,151 @@ struct RoundtableCanvasView: View {
                 .font(.system(.headline, design: .monospaced).bold())
                 .foregroundColor(.red)
         }
+    }
+
+    @ViewBuilder
+    private var roundtableIncomingContracts: some View {
+        let pending = snapshot.contracts.filter { $0.counterpartyId == session.localPlayerId && $0.status == .proposed }
+        ForEach(pending) { contract in
+            VStack(alignment: .leading, spacing: 4) {
+                Text("📜 \(contract.proposerName) 抵押契约（\(contract.collateralSummary)）")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.cyan)
+                Text(contract.condition.summary)
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.yellow)
+                HStack(spacing: 6) {
+                    Button("签署生效") {
+                        session.send(.respondContract(contractId: contract.id, accept: true))
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.borderedProminent)
+                    .tint(.cyan)
+                    Button("拒") {
+                        session.send(.respondContract(contractId: contract.id, accept: false))
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(8)
+            .background(Color(red: 0.05, green: 0.12, blue: 0.20).opacity(0.95))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.85), lineWidth: 1.4))
+            .cornerRadius(8)
+        }
+    }
+
+    @ViewBuilder
+    private var roundtableObservedFactsCard: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("👁 我的主观见闻")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.indigo)
+                Spacer()
+                Button("×") { showObservedFacts = false }
+                    .font(.caption.bold())
+                    .buttonStyle(.plain)
+                    .foregroundColor(.gray)
+            }
+            if snapshot.observedFacts.isEmpty {
+                Text("暂未察觉到关键动静。")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.gray)
+            } else {
+                ForEach(snapshot.observedFacts.reversed()) { obs in
+                    HStack(spacing: 4) {
+                        Text(obs.isBlurred ? "🌫" : "👁").font(.system(size: 9.5))
+                        Text("[\(formatRTClock(obs.approxClockSec))] \(obs.subjectLabel)在\(obs.roomLabel)\(obs.verbLabel)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundColor(obs.isBlurred ? .gray : .white)
+                            .lineLimit(2)
+                        Spacer()
+                        Text("\(Int((obs.confidence * 100).rounded()))%")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(obs.confidence >= 0.7 ? .mint : (obs.confidence >= 0.45 ? .yellow : .pink))
+                    }
+                }
+            }
+        }
+        .frame(width: 280)
+        .padding(8)
+        .background(Color(red: 0.06, green: 0.07, blue: 0.14).opacity(0.95))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.indigo.opacity(0.8), lineWidth: 1.2))
+        .cornerRadius(8)
+    }
+
+    @ViewBuilder
+    private func roundtableContractComposer(me: PlayerView) -> some View {
+        let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
+        let myCarried = snapshot.items.filter { $0.location == .player(playerId: me.id) }
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("📜 当庭发起契约")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(.cyan)
+                Spacer()
+                Button("×") { showContractComposer = false }
+                    .font(.caption.bold())
+                    .buttonStyle(.plain)
+                    .foregroundColor(.gray)
+            }
+            if others.isEmpty {
+                Text("暂无可签约对象。")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.gray)
+            } else {
+                HStack(spacing: 4) {
+                    Text("对象:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractCounterpartyId) {
+                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("抵押:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractStakeItemId) {
+                        Text("1★ 信用").tag("")
+                        ForEach(myCarried) { it in Text(it.name).tag(it.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("承诺:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractConditionKind) {
+                        Text("投票给目标").tag("voteFor")
+                        Text("不指控目标").tag("doNotAccuse")
+                        Text("不反对目标").tag("doNotObject")
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("目标:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractTargetId) {
+                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                Button("当庭发出") {
+                    let partner = contractCounterpartyId.isEmpty ? (others.first?.id ?? "") : contractCounterpartyId
+                    let target = contractTargetId.isEmpty ? partner : contractTargetId
+                    let stake: String? = contractStakeItemId.isEmpty ? nil : contractStakeItemId
+                    session.send(.proposeContract(counterpartyId: partner, stakeItemId: stake, conditionKind: contractConditionKind, targetPlayerId: target))
+                    showContractComposer = false
+                }
+                .font(.caption2.bold())
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+            }
+        }
+        .frame(width: 248)
+        .padding(8)
+        .background(Color(red: 0.04, green: 0.11, blue: 0.17).opacity(0.95))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.85), lineWidth: 1.3))
+        .cornerRadius(8)
+    }
+
+    private func formatRTClock(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let mins = (total / 60) % 60
+        let secs = total % 60
+        return String(format: "%02d:%02d", mins, secs)
     }
 
     private func compactBanner(_ text: String, bg: Color, stroke: Color) -> some View {
@@ -420,17 +622,29 @@ struct RoundtableCanvasView: View {
                         .foregroundColor(.pink)
                         .lineLimit(1)
                 }
+                if !p.traceKinds.isEmpty {
+                    Text("🧬")
+                        .font(.system(size: 8))
+                }
             }
 
             if p.status == .alive && me?.status == .alive {
-                Button(silenced ? "🤐封口" : "投他") {
-                    session.send(.castVote(targetPlayerId: p.id))
-                    SoundManager.shared.play(.click, volume: 0.7)
+                HStack(spacing: 4) {
+                    Button(silenced ? "🤐封口" : "投他") {
+                        session.send(.castVote(targetPlayerId: p.id))
+                        SoundManager.shared.play(.click, volume: 0.7)
+                    }
+                    .font(.system(size: 9, weight: .bold))
+                    .buttonStyle(.borderedProminent)
+                    .tint(silenced ? .gray : .red)
+                    .disabled(silenced)
+                    Button("🔎") {
+                        session.send(.inspectEntityTraces(category: "player", entityId: p.id))
+                        SoundManager.shared.play(.click, volume: 0.55)
+                    }
+                    .font(.system(size: 8.5))
+                    .buttonStyle(.bordered)
                 }
-                .font(.system(size: 9, weight: .bold))
-                .buttonStyle(.borderedProminent)
-                .tint(silenced ? .gray : .red)
-                .disabled(silenced)
             } else {
                 Text(p.status == .jailed ? "⛓禁闭" : "👻已故")
                     .font(.system(size: 9))
