@@ -12,6 +12,115 @@ struct EvidenceCardCenterKey: PreferenceKey {
     }
 }
 
+struct ContractActionOption: Identifiable, Sendable {
+    let id: String
+    let icon: String
+}
+
+let contractActionOptions: [ContractActionOption] = [
+    ContractActionOption(id: "voteFor", icon: "🗳"),
+    ContractActionOption(id: "doNotAccuse", icon: "🛡"),
+    ContractActionOption(id: "doNotObject", icon: "🤐")
+]
+
+struct ContractActionDial: View {
+    let label: String?
+    let counterpartyId: String
+    let voteTargetId: String
+    let myItems: [EvidenceItem]
+    @Binding var stakeIndex: Int
+    let isCompact: Bool
+    let onPropose: (String, String?, String, String) -> Void
+    let onDismiss: () -> Void
+
+    static func resolveVoteTarget(
+        snapshot: GameSnapshot,
+        meId: String,
+        counterpartyId: String,
+        preferredId: String? = nil
+    ) -> String {
+        if let preferredId,
+           preferredId != meId,
+           preferredId != counterpartyId,
+           snapshot.players.contains(where: { $0.id == preferredId && $0.status == .alive }) {
+            return preferredId
+        }
+        var bestId: String?
+        var bestScore = Int.min
+        for candidate in snapshot.players where candidate.id != meId && candidate.id != counterpartyId && candidate.status == .alive {
+            let anchorBonus = (snapshot.anchoredTargetId == candidate.id) ? 1000 : 0
+            let score = anchorBonus + (snapshot.roundtable?.suspicionScores[candidate.id] ?? 0)
+            if score > bestScore {
+                bestScore = score
+                bestId = candidate.id
+            }
+        }
+        return bestId ?? counterpartyId
+    }
+
+    private var currentStakeItem: EvidenceItem? {
+        let count = myItems.count + 1
+        let safeIdx = count > 0 ? (stakeIndex % count) : 0
+        guard safeIdx > 0, safeIdx - 1 < myItems.count else { return nil }
+        return myItems[safeIdx - 1]
+    }
+
+    var body: some View {
+        let stakeItem = currentStakeItem
+        HStack(spacing: isCompact ? 4 : 6) {
+            if let label {
+                Text(label)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+            }
+            stakeButton(stakeItem: stakeItem)
+            ForEach(contractActionOptions) { option in
+                actionButton(for: option, stakeItem: stakeItem)
+            }
+            Button("×", action: onDismiss)
+                .font(.system(size: isCompact ? 10 : 12, weight: .bold))
+                .buttonStyle(.plain)
+                .foregroundColor(.gray)
+        }
+        .padding(.horizontal, isCompact ? 5 : 8)
+        .padding(.vertical, isCompact ? 3 : 5)
+        .background(Color(red: 0.04, green: 0.11, blue: 0.17).opacity(0.95))
+        .overlay(Capsule().stroke(Color.cyan.opacity(0.85), lineWidth: isCompact ? 1.1 : 1.3))
+        .clipShape(Capsule())
+    }
+
+    private func stakeButton(stakeItem: EvidenceItem?) -> some View {
+        let size: CGFloat = isCompact ? 20 : 24
+        return Button {
+            stakeIndex = (stakeIndex + 1) % max(1, myItems.count + 1)
+        } label: {
+            Text(stakeItem == nil ? "★" : "📦")
+                .font(.system(size: isCompact ? 10 : 12))
+                .frame(width: size, height: size)
+                .background(Circle().fill(Color.yellow.opacity(0.24)))
+                .overlay(Circle().stroke(Color.yellow.opacity(0.85), lineWidth: isCompact ? 1 : 1.2))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func actionButton(for option: ContractActionOption, stakeItem: EvidenceItem?) -> some View {
+        let size: CGFloat = isCompact ? 22 : 26
+        let targetId = option.id == "voteFor" ? voteTargetId : counterpartyId
+        return Button {
+            onPropose(counterpartyId, stakeItem?.id, option.id, targetId)
+            onDismiss()
+        } label: {
+            Text(option.icon)
+                .font(.system(size: isCompact ? 11 : 13))
+                .frame(width: size, height: size)
+                .background(Circle().fill(Color.cyan.opacity(0.24)))
+                .overlay(Circle().stroke(Color.cyan.opacity(0.9), lineWidth: isCompact ? 1.2 : 1.4))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct RoundtableCanvasView: View {
     @ObservedObject var session: GameSessionController
     @ObservedObject private var voice: VoiceChatManager
@@ -702,61 +811,29 @@ struct RoundtableCanvasView: View {
                     }
                 }
                 if contractSeatId == p.id, let me, p.id != me.id {
-                    let myCarried = snapshot.items.filter { $0.location == .player(playerId: me.id) }
-                    let stakeCount = myCarried.count + 1
-                    let safeIdx = stakeCount > 0 ? (contractStakeIndex % stakeCount) : 0
-                    let stakeItem: EvidenceItem? = (safeIdx > 0 && safeIdx - 1 < myCarried.count) ? myCarried[safeIdx - 1] : nil
-                    HStack(spacing: 4) {
-                        Button {
-                            contractStakeIndex = (contractStakeIndex + 1) % max(1, stakeCount)
-                        } label: {
-                            Text(stakeItem == nil ? "★" : "📦")
-                                .font(.system(size: 10))
-                                .frame(width: 20, height: 20)
-                                .background(Circle().fill(Color.yellow.opacity(0.24)))
-                                .overlay(Circle().stroke(Color.yellow.opacity(0.85), lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                        ForEach([("voteFor", "🗳"), ("doNotAccuse", "🛡"), ("doNotObject", "🤐")], id: \.0) { kind, icon in
-                            let selectedOther = (selectedSuspectId != nil && selectedSuspectId != me.id && selectedSuspectId != p.id)
-                                ? snapshot.players.first(where: { $0.id == selectedSuspectId && $0.status == .alive })?.id
-                                : nil
-                            let thirdParty = snapshot.players
-                                .filter { $0.id != me.id && $0.id != p.id && $0.status == .alive }
-                                .max(by: { a, b in
-                                    let aScore = (snapshot.anchoredTargetId == a.id ? 1000 : 0) + (snapshot.roundtable?.suspicionScores[a.id] ?? 0)
-                                    let bScore = (snapshot.anchoredTargetId == b.id ? 1000 : 0) + (snapshot.roundtable?.suspicionScores[b.id] ?? 0)
-                                    return aScore < bScore
-                                })?.id
-                            let conditionTargetId = (kind == "voteFor") ? (selectedOther ?? thirdParty ?? p.id) : p.id
-                            Button {
-                                session.send(.proposeContract(
-                                    counterpartyId: p.id,
-                                    stakeItemId: stakeItem?.id,
-                                    conditionKind: kind,
-                                    targetPlayerId: conditionTargetId
-                                ))
-                                SoundManager.shared.play(.click, volume: 0.72)
-                                contractSeatId = nil
-                            } label: {
-                                Text(icon)
-                                    .font(.system(size: 11))
-                                    .frame(width: 22, height: 22)
-                                    .background(Circle().fill(Color.cyan.opacity(0.24)))
-                                    .overlay(Circle().stroke(Color.cyan.opacity(0.9), lineWidth: 1.2))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        Button("×") { contractSeatId = nil }
-                            .font(.system(size: 10, weight: .bold))
-                            .buttonStyle(.plain)
-                            .foregroundColor(.gray)
-                    }
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 3)
-                    .background(Color(red: 0.04, green: 0.11, blue: 0.17).opacity(0.95))
-                    .overlay(Capsule().stroke(Color.cyan.opacity(0.85), lineWidth: 1.1))
-                    .clipShape(Capsule())
+                    ContractActionDial(
+                        label: nil,
+                        counterpartyId: p.id,
+                        voteTargetId: ContractActionDial.resolveVoteTarget(
+                            snapshot: snapshot,
+                            meId: me.id,
+                            counterpartyId: p.id,
+                            preferredId: selectedSuspectId
+                        ),
+                        myItems: snapshot.items.filter { $0.location == .player(playerId: me.id) },
+                        stakeIndex: $contractStakeIndex,
+                        isCompact: true,
+                        onPropose: { partner, stakeId, kind, targetId in
+                            session.send(.proposeContract(
+                                counterpartyId: partner,
+                                stakeItemId: stakeId,
+                                conditionKind: kind,
+                                targetPlayerId: targetId
+                            ))
+                            SoundManager.shared.play(.click, volume: 0.72)
+                        },
+                        onDismiss: { contractSeatId = nil }
+                    )
                 }
             } else {
                 Text(p.status == .jailed ? "⛓禁闭" : "👻已故")

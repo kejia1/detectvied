@@ -1232,62 +1232,29 @@ struct GameContainerView: View {
         let nearest = snapshot.players
             .filter { $0.id != me.id && $0.status == .alive && $0.x >= 0 }
             .min(by: { hypot($0.x - me.x, $0.y - me.y) < hypot($1.x - me.x, $1.y - me.y) })
-        let stakeCount = myItems.count + 1
-        let safeIdx = stakeCount > 0 ? (contractStakeIndex % stakeCount) : 0
-        let stakeItem: EvidenceItem? = (safeIdx > 0 && safeIdx - 1 < myItems.count) ? myItems[safeIdx - 1] : nil
         if let target = nearest {
-            HStack(spacing: 6) {
-                Text(target.displayName)
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                Button {
-                    contractStakeIndex = (contractStakeIndex + 1) % max(1, stakeCount)
-                } label: {
-                    Text(stakeItem == nil ? "★" : "📦")
-                        .font(.system(size: 12))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.yellow.opacity(0.22)))
-                        .overlay(Circle().stroke(Color.yellow.opacity(0.85), lineWidth: 1.2))
-                }
-                .buttonStyle(.plain)
-                ForEach([("voteFor", "🗳"), ("doNotAccuse", "🛡"), ("doNotObject", "🤐")], id: \.0) { kind, icon in
-                    let thirdParty = snapshot.players
-                        .filter { $0.id != me.id && $0.id != target.id && $0.status == .alive }
-                        .max(by: { a, b in
-                            let aScore = (snapshot.anchoredTargetId == a.id ? 1000 : 0) + (snapshot.roundtable?.suspicionScores[a.id] ?? 0)
-                            let bScore = (snapshot.anchoredTargetId == b.id ? 1000 : 0) + (snapshot.roundtable?.suspicionScores[b.id] ?? 0)
-                            return aScore < bScore
-                        })
-                    let conditionTargetId = (kind == "voteFor") ? (thirdParty?.id ?? target.id) : target.id
-                    Button {
-                        session.send(.proposeContract(
-                            counterpartyId: target.id,
-                            stakeItemId: stakeItem?.id,
-                            conditionKind: kind,
-                            targetPlayerId: conditionTargetId
-                        ))
-                        SoundManager.shared.play(.click, volume: 0.7)
-                        showContractDial = false
-                    } label: {
-                        Text(icon)
-                            .font(.system(size: 13))
-                            .frame(width: 26, height: 26)
-                            .background(Circle().fill(Color.cyan.opacity(0.22)))
-                            .overlay(Circle().stroke(Color.cyan.opacity(0.9), lineWidth: 1.4))
-                    }
-                    .buttonStyle(.plain)
-                }
-                Button("×") { showContractDial = false }
-                    .font(.caption.bold())
-                    .buttonStyle(.plain)
-                    .foregroundColor(.gray)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Color(red: 0.04, green: 0.11, blue: 0.17).opacity(0.94))
-            .overlay(Capsule().stroke(Color.cyan.opacity(0.85), lineWidth: 1.3))
-            .clipShape(Capsule())
+            ContractActionDial(
+                label: target.displayName,
+                counterpartyId: target.id,
+                voteTargetId: ContractActionDial.resolveVoteTarget(
+                    snapshot: snapshot,
+                    meId: me.id,
+                    counterpartyId: target.id
+                ),
+                myItems: myItems,
+                stakeIndex: $contractStakeIndex,
+                isCompact: false,
+                onPropose: { partner, stakeId, kind, targetId in
+                    session.send(.proposeContract(
+                        counterpartyId: partner,
+                        stakeItemId: stakeId,
+                        conditionKind: kind,
+                        targetPlayerId: targetId
+                    ))
+                    SoundManager.shared.play(.click, volume: 0.7)
+                },
+                onDismiss: { showContractDial = false }
+            )
         }
     }
 
