@@ -66,6 +66,11 @@ public actor MatchEngine {
     private var contractBreachCount: Int = 0
     private var contractFulfilledCount: Int = 0
     private var traceTransferEvents: Int = 0
+    private var entityLineages: [String: [TraceSample]] = [:]
+    private var groupDynamics: GroupDynamicsState = GroupDynamicsState()
+    private var diffusedSignals: [DiffusedSignal] = []
+    private var lastDominoTime: [String: Double] = [:]
+    private var dominoTriggerCount: Int = 0
     private var feedMessages: [String] = []
     private let ghostNoteTemplates: [String] = [
         "小心刚跟你擦肩的人，他袖口不干净。",
@@ -409,6 +414,12 @@ public actor MatchEngine {
 
         case .scrubEntityTraces(let category, let entityId):
             return handleScrubEntityTraces(playerId: playerId, category: category, entityId: entityId)
+
+        case .compareLineage(let catA, let idA, let catB, let idB):
+            return handleCompareLineage(playerId: playerId, catA: catA, idA: idA, catB: catB, idB: idB)
+
+        case .relaySignal(let signalId, let intent, let overrideRoomId):
+            return handleRelaySignal(playerId: playerId, signalId: signalId, intent: intent, overrideRoomId: overrideRoomId)
         }
     }
 
@@ -431,6 +442,7 @@ public actor MatchEngine {
                 guard var pl = players[pid], pl.status == .alive else { continue }
                 let nearBody = deadPositions.contains { $0.distance(to: Point2D(x: pl.x, y: pl.y)) <= 135.0 }
                 pl.stress = RiskRewardEngine.stepStress(current: pl.stress, urgency: pl.urgency, isBlackout: isBlackout, nearDanger: nearBody, dt: dt)
+                pl.focus = ScarcityEngine.stepRecovery(current: pl.focus, urgency: pl.urgency, isBlackout: isBlackout, dt: dt)
                 players[pid] = pl
             }
             if !entityTraces.isEmpty {
@@ -440,6 +452,14 @@ public actor MatchEngine {
                     if !decayed.isEmpty { nextTraces[k] = decayed }
                 }
                 entityTraces = nextTraces
+            }
+            if !entityLineages.isEmpty {
+                var nextLineages: [String: [TraceSample]] = [:]
+                for (k, samples) in entityLineages {
+                    let aged = ForensicLineageEngine.stepFreshness(samples, dt: dt, entropy: matchEntropy)
+                    if !aged.isEmpty { nextLineages[k] = aged }
+                }
+                entityLineages = nextLineages
             }
         }
         // Universal map-agnostic trace decay (footprints & fake trails fade over time unless scrubbed)
@@ -614,7 +634,10 @@ public actor MatchEngine {
                     credibility: p.credibility,
                     urgency: isSelf ? p.urgency : .normal,
                     stress: isSelf ? p.stress : 0.0,
-                    traceKinds: (entityTraces[ContactTransferEngine.entityKey(category: "player", id: p.id)] ?? []).map(\.displayName)
+                    traceKinds: (entityTraces[ContactTransferEngine.entityKey(category: "player", id: p.id)] ?? []).map(\.displayName),
+                    focus: isSelf ? p.focus : ScarcityEngine.maxFocus,
+                    crowdHeat: (phase == .roundtable) ? GroupDynamicsEngine.targetHeat(for: p.id, state: groupDynamics) : 0.0,
+                    lineageColorHex: lineageColor(for: ContactTransferEngine.entityKey(category: "player", id: p.id))
                 ))
             } else {
                 // In roundtable/lobby we always include all players; during freeRoam keep minimal roster entry off-screen hidden
@@ -652,7 +675,10 @@ public actor MatchEngine {
                     credibility: (phase == .roundtable || phase == .replaySummary) ? p.credibility : FactEngine.maxCredibility,
                     urgency: .normal,
                     stress: 0.0,
-                    traceKinds: []
+                    traceKinds: [],
+                    focus: ScarcityEngine.maxFocus,
+                    crowdHeat: (phase == .roundtable) ? GroupDynamicsEngine.targetHeat(for: p.id, state: groupDynamics) : 0.0,
+                    lineageColorHex: nil
                 ))
             }
         }
@@ -802,6 +828,30 @@ public actor MatchEngine {
             }
         }
 
+        let myKey = ContactTransferEngine.entityKey(category: "player", id: recipientId)
+        let visibleKeys = Array(traceSummary.keys)
+        var matchedKeys = Set<String>()
+        for i in 0..<visibleKeys.count {
+            let kA = visibleKeys[i]
+            guard let sA = entityLineages[kA], !sA.isEmpty else { continue }
+            for j in (i + 1)..<visibleKeys.count {
+                let kB = visibleKeys[j]
+                guard let sB = entityLineages[kB], !sB.isEmpty else { continue }
+                if let match = ForensicLineageEngine.compare(samplesA: sA, samplesB: sB), match.isSameSource {
+                    matchedKeys.insert(kA)
+                    matchedKeys.insert(kB)
+                }
+            }
+            if kA != myKey, let mine = entityLineages[myKey], !mine.isEmpty,
+               let match = ForensicLineageEngine.compare(samplesA: mine, samplesB: sA), match.isSameSource {
+                matchedKeys.insert(kA)
+                matchedKeys.insert(myKey)
+            }
+        }
+        let visibleSignals = diffusedSignals.suffix(8).filter { sig in
+            phase == .roundtable || phase == .replaySummary || sig.chain.contains(recipientId) || sig.originObserverId == recipientId
+        }
+
         return GameSnapshot(
             seq: seq,
             scenarioId: scenario.id,
@@ -854,6 +904,9 @@ public actor MatchEngine {
             observedFacts: obsFacts,
             contracts: visibleContracts,
             traceSummaryByKey: traceSummary,
+            diffusedSignals: Array(visibleSignals),
+            anchoredTargetId: (phase == .roundtable) ? groupDynamics.anchoredTargetId : nil,
+            matchedLineageKeys: Array(matchedKeys).sorted(),
             replay: phase == .replaySummary ? lastReplay : nil,
             feedMessages: Array(feedMessages.suffix(8))
         )
@@ -978,6 +1031,7 @@ public actor MatchEngine {
             p.credibility = FactEngine.maxCredibility
             p.urgency = .normal
             p.stress = 0.0
+            p.focus = ScarcityEngine.startingFocus
             p.score = 0
             p.stats = PlayerStats()
             kept[pid] = p
@@ -988,6 +1042,11 @@ public actor MatchEngine {
         nextFactID = 1
         ghostRumors = []
         entityTraces = [:]
+        entityLineages = [:]
+        groupDynamics = GroupDynamicsState()
+        diffusedSignals = []
+        lastDominoTime = [:]
+        dominoTriggerCount = 0
         matchEntropy = 10.0
         peakEntropy = 10.0
         universalContracts = []
@@ -1199,7 +1258,11 @@ public actor MatchEngine {
         let stepDist = moveSpeed * speedMultiplier * 0.05 // 20 Hz step
         let targetX = clamp(p.x + nx * stepDist, min: 36, max: scenario.map.worldWidth - 36)
         let targetY = clamp(p.y + ny * stepDist, min: 36, max: scenario.map.worldHeight - 36)
-        return applyPlayerPosition(&p, newX: targetX, newY: targetY, facingAngle: atan2(ny, nx))
+        let out = applyPlayerPosition(&p, newX: targetX, newY: targetY, facingAngle: atan2(ny, nx))
+        if out.accepted {
+            evaluateDominoReactions(for: playerId, extraEnvTags: [], targetTags: [])
+        }
+        return out
     }
 
     private func handleSetPosition(playerId: String, x: Double, y: Double, facingAngle: Double) -> CommandOutcome {
@@ -1374,6 +1437,7 @@ public actor MatchEngine {
         if p.urgency == .rushed {
             applyEntropy(.rushedAction)
         }
+        evaluateDominoReactions(for: playerId, extraEnvTags: ["contact"], targetTags: lock ? ["lockedDoor"] : [])
         bumpAction(playerId)
         pushFeed("\(p.displayName) \(lock ? "反锁" : "打开")了\(dDef.name)")
         return CommandOutcome(accepted: true)
@@ -1414,6 +1478,8 @@ public actor MatchEngine {
         items[itemId] = item
         let dropRisk = riskProfile(for: p, baseNoiseRadius: 135)
         transferContact(catA: "player", idA: playerId, catB: "item", idB: itemId, rate: 0.36 * dropRisk.traceTransferMultiplier)
+        let dropTargetTags = Set((entityTraces[ContactTransferEngine.entityKey(category: "item", id: itemId)] ?? []).map(\.kind)).union(item.tags)
+        evaluateDominoReactions(for: playerId, extraEnvTags: ["contact"], targetTags: dropTargetTags)
         emitSoundRipple(x: p.x, y: p.y, label: p.stress >= 65 ? "砰！" : "哐当", radius: dropRisk.effectiveNoiseRadius, colorHex: "#FFAB91")
         if p.urgency == .rushed { applyEntropy(.rushedAction) }
         return CommandOutcome(accepted: true)
@@ -1484,6 +1550,9 @@ public actor MatchEngine {
         guard hypot(actor.x - target.x, actor.y - target.y) <= interactRange else {
             return CommandOutcome(accepted: false, message: "离对方太远，够不着口袋")
         }
+        guard spendFocus(for: playerId, kind: .plantOrForge) else {
+            return CommandOutcome(accepted: false, message: "⚡ 专注度不足，暂时无法偷塞")
+        }
         // Atomic pocket plant!
         item.location = .player(playerId: targetId)
         item.lastTouchedBy = playerId
@@ -1493,6 +1562,8 @@ public actor MatchEngine {
         transferContact(catA: "player", idA: playerId, catB: "item", idB: itemId, rate: 0.45 * plantRisk.traceTransferMultiplier)
         transferContact(catA: "item", idA: itemId, catB: "player", idB: targetId, rate: 0.48 * plantRisk.traceTransferMultiplier)
         transferContact(catA: "player", idA: playerId, catB: "player", idB: targetId, rate: 0.25 * plantRisk.traceTransferMultiplier)
+        let plantTags = Set((entityTraces[ContactTransferEngine.entityKey(category: "item", id: itemId)] ?? []).map(\.kind)).union(item.tags)
+        evaluateDominoReactions(for: playerId, extraEnvTags: ["contact"], targetTags: plantTags)
         bumpPlant(playerId)
         recordHighlight(kind: "plant", actor: actor.displayName, target: "\(target.displayName)的口袋", item: item.name, x: target.x, y: target.y)
         checkObjectiveCompletion(for: playerId, action: .plantItemElsewhere, itemId: itemId)
@@ -2004,6 +2075,9 @@ public actor MatchEngine {
         guard let caught = target else {
             return CommandOutcome(accepted: false, message: "视野内没有可抓拍的可疑人物")
         }
+        guard spendFocus(for: playerId, kind: .snapPhoto) else {
+            return CommandOutcome(accepted: false, message: "⚡ 专注度不足，暂时无法抓拍")
+        }
 
         lastPhotoTime[playerId] = matchTime
         let roomName = scenario.map.rooms.first(where: { $0.id == caught.roomId })?.name ?? caught.roomId
@@ -2235,6 +2309,7 @@ public actor MatchEngine {
             guard let p = players[playerId], p.status == .alive else { return CommandOutcome(accepted: false) }
         }
         phase = .roundtable
+        groupDynamics = GroupDynamicsState()
         let rtDuration = (paceMode == .classic) ? scenario.meta.roundtableDurationSec : paceMode.roundtableDurationSec
         roundtable = RoundtableState(
             callerId: playerId,
@@ -2558,8 +2633,16 @@ public actor MatchEngine {
         if let tid = targetId {
             let baseDelta = EvidenceRelations.suspicionDelta(bestStrength: best, tags: item.tags)
             let entBoost = EntropyEngine.modifiers(for: matchEntropy).suspicionGainMultiplier
-            let delta = max(1, Int((Double(baseDelta) * weight * entBoost).rounded()))
-            rt.suspicionScores[tid, default: 0] = min(100, rt.suspicionScores[tid, default: 0] + delta)
+            let scaledBase = max(1, Int((Double(baseDelta) * weight * entBoost).rounded()))
+            let impact = GroupDynamicsEngine.evaluateAccusation(
+                baseDelta: scaledBase,
+                accuserId: playerId,
+                accuserCredibility: actor.credibility,
+                targetId: tid,
+                state: groupDynamics
+            )
+            groupDynamics = impact.updatedState
+            rt.suspicionScores[tid, default: 0] = min(100, rt.suspicionScores[tid, default: 0] + impact.effectiveDelta)
             if let targetP = players[tid] {
                 recordFact(subject: targetP, verb: .accused, itemId: item.id, itemName: item.name, roomId: targetP.roomId, tags: item.tags, isForged: item.hasFakeBlood, isPublic: true)
             }
@@ -2863,6 +2946,10 @@ public actor MatchEngine {
         guard !item.tags.contains("murderWeapon") else {
             return CommandOutcome(accepted: false, message: "真凶器已经沾满真血了")
         }
+        guard spendFocus(for: playerId, kind: .plantOrForge) else {
+            return CommandOutcome(accepted: false, message: "⚡ 专注度不足，暂时无法伪造假血")
+        }
+        if let updated = players[playerId] { p = updated }
         item.hasFakeBlood = true
         item.forgedByPlayerId = playerId
         item.tags.insert("bloody")
@@ -2890,6 +2977,7 @@ public actor MatchEngine {
         if overApplied {
             applyTrace(kind: "fakeBlood", intensity: 0.72, sourceActorId: playerId, cat: "player", id: playerId)
         }
+        evaluateDominoReactions(for: playerId, extraEnvTags: ["contact"], targetTags: ["fakeBlood"])
         matchEntropy = EntropyEngine.applyEvent(.forgery, to: matchEntropy)
         recordHighlight(kind: "plant", actor: p.displayName, target: "假血浆", item: item.name, x: p.x, y: p.y)
         let msg = overApplied
@@ -2939,6 +3027,10 @@ public actor MatchEngine {
         guard changedRoom != nil || changedAct != nil else {
             return CommandOutcome(accepted: false, message: "请至少把一张假贴纸盖到照片上！")
         }
+        guard spendFocus(for: playerId, kind: .plantOrForge) else {
+            return CommandOutcome(accepted: false, message: "⚡ 专注度不足，暂时无法篡改照片")
+        }
+        if let updated = players[playerId] { p = updated }
         leverageCards[idx].fakeRoomName = changedRoom
         leverageCards[idx].fakeActLabel = changedAct
         leverageCards[idx].stickerOffsetX = clamp(offsetX, min: -38, max: 38)
@@ -2984,6 +3076,14 @@ public actor MatchEngine {
             rt.suspicionScores[accuserId, default: 0] = min(100, rt.suspicionScores[accuserId, default: 0] + 32)
             if let tid = targetId {
                 rt.suspicionScores[tid, default: 0] = max(0, rt.suspicionScores[tid, default: 0] - 26)
+                let backlash = GroupDynamicsEngine.evaluateBacklash(clearedTargetId: tid, state: groupDynamics)
+                for instId in backlash.instigatorIds {
+                    rt.suspicionScores[instId, default: 0] = min(100, rt.suspicionScores[instId, default: 0] + backlash.suspicionPenalty)
+                }
+            }
+            if var inspMut = players[playerId] {
+                inspMut.focus = ScarcityEngine.refundForDeduction(current: inspMut.focus)
+                players[playerId] = inspMut
             }
             addStain(.clownNose, to: accuserId)
             crackCredibility(for: accuserId)
@@ -3067,6 +3167,14 @@ public actor MatchEngine {
             rt.suspicionScores[accuserId, default: 0] = min(100, rt.suspicionScores[accuserId, default: 0] + 30)
             if let tid = targetId {
                 rt.suspicionScores[tid, default: 0] = max(0, rt.suspicionScores[tid, default: 0] - 24)
+                let backlash = GroupDynamicsEngine.evaluateBacklash(clearedTargetId: tid, state: groupDynamics)
+                for instId in backlash.instigatorIds {
+                    rt.suspicionScores[instId, default: 0] = min(100, rt.suspicionScores[instId, default: 0] + backlash.suspicionPenalty)
+                }
+            }
+            if var inspMut = players[playerId] {
+                inspMut.focus = ScarcityEngine.refundForDeduction(current: inspMut.focus)
+                players[playerId] = inspMut
             }
             addStain(.clownNose, to: accuserId)
             crackCredibility(for: accuserId)
@@ -3326,7 +3434,7 @@ public actor MatchEngine {
         isPublic: Bool = false
     ) {
         let rName = scenario.map.rooms.first(where: { $0.id == roomId })?.name ?? roomId
-        worldFacts.append(WorldFact(
+        let newFact = WorldFact(
             id: "f_\(nextFactID)",
             subjectPlayerId: subject.id,
             subjectName: subject.displayName,
@@ -3340,7 +3448,24 @@ public actor MatchEngine {
             tags: tags,
             isForged: isForged,
             isPublic: isPublic
-        ))
+        )
+        worldFacts.append(newFact)
+        if isPublic || verb == .killed || verb == .tamperedTime || verb == .triggeredPower {
+            let seededObs = ObservationEngine.filterFact(
+                newFact,
+                observerId: subject.id,
+                distance: 140,
+                isOccluded: false,
+                isDark: isBlackout,
+                observerStress: subject.stress,
+                observerCredibility: subject.credibility,
+                entropy: matchEntropy
+            )
+            diffusedSignals.append(InformationDiffusionEngine.seed(from: seededObs, fact: newFact, observerId: subject.id))
+            if diffusedSignals.count > 40 {
+                diffusedSignals.removeFirst(diffusedSignals.count - 40)
+            }
+        }
         nextFactID += 1
         if worldFacts.count > 120 {
             worldFacts.removeFirst(worldFacts.count - 120)
@@ -3404,6 +3529,7 @@ public actor MatchEngine {
         let wasZeroCred = (actor.credibility == 0)
         restoreCredibility(for: playerId)
         if var updatedActor = players[playerId] {
+            updatedActor.focus = ScarcityEngine.refundForDeduction(current: updatedActor.focus, amount: 26.0)
             updatedActor.stats.linksCreatedCount += 1
             if wasZeroCred {
                 updatedActor.stats.redemptionsCount += 1
@@ -3439,6 +3565,9 @@ public actor MatchEngine {
         guard let ev = rt.presented.first(where: { $0.id == presentedId }) else {
             return CommandOutcome(accepted: false, message: "找不到目标证物")
         }
+        guard spendFocus(for: playerId, kind: .forceInspect) else {
+            return CommandOutcome(accepted: false, message: "⚡ 专注度不足，暂时无法强制验真")
+        }
         let outcome: CommandOutcome
         if ev.canTestBlood && ev.inspectionState == "none" {
             outcome = handleInspectEvidence(playerId: playerId, presentedId: presentedId)
@@ -3463,6 +3592,10 @@ public actor MatchEngine {
         guard matchTime - p.lastDistractionTime >= distCD else {
             return CommandOutcome(accepted: false, message: "掷石引开冷却中")
         }
+        guard spendFocus(for: playerId, kind: .distraction) else {
+            return CommandOutcome(accepted: false, message: "⚡ 专注度不足，暂时无法掷石引开")
+        }
+        if let updated = players[playerId] { p = updated }
         let dx = worldX - p.x
         let dy = worldY - p.y
         let dist = hypot(dx, dy)
@@ -3649,9 +3782,74 @@ public actor MatchEngine {
         )
     }
 
+    private func lineageColor(for entityKey: String) -> String? {
+        guard let top = entityLineages[entityKey]?.first else { return nil }
+        switch top.kind {
+        case "blood": return "#EF5350"
+        case "fakeBlood": return "#F48FB1"
+        case "soot": return "#90A4AE"
+        case "oil": return "#FFB74D"
+        case "powder": return "#80DEEA"
+        default: return "#CE93D8"
+        }
+    }
+
+    private func spendFocus(for playerId: String, kind: FocusCostKind) -> Bool {
+        guard var p = players[playerId] else { return false }
+        guard let remaining = ScarcityEngine.spend(current: p.focus, kind: kind, entropy: matchEntropy) else {
+            return false
+        }
+        p.focus = remaining
+        players[playerId] = p
+        return true
+    }
+
+    private func evaluateDominoReactions(for playerId: String, extraEnvTags: Set<String>, targetTags: Set<String>) {
+        guard phase == .freeRoam, var actor = players[playerId], actor.status == .alive else { return }
+        if let last = lastDominoTime[playerId], matchTime - last < 2.2 { return }
+        let actorKey = ContactTransferEngine.entityKey(category: "player", id: playerId)
+        let actorTags = Set((entityTraces[actorKey] ?? []).map(\.kind))
+        var envTags = extraEnvTags
+        if isBlackout { envTags.insert("dark") }
+        let roomPeers = players.values.filter { $0.id != playerId && $0.status == .alive && $0.roomId == actor.roomId }.count
+        if roomPeers >= 2 { envTags.insert("crowded") }
+
+        let triggers = DominoReactionEngine.evaluate(
+            actorTags: actorTags,
+            environmentTags: envTags,
+            targetTags: targetTags,
+            urgency: actor.urgency,
+            stress: actor.stress,
+            entropy: matchEntropy
+        )
+        guard !triggers.isEmpty else { return }
+        lastDominoTime[playerId] = matchTime
+        for tr in triggers {
+            dominoTriggerCount += 1
+            emitSoundRipple(x: actor.x, y: actor.y, label: tr.soundLabel, radius: tr.soundRadius, colorHex: tr.colorHex, duration: 1.6)
+            matchEntropy = EntropyEngine.clampEntropy(matchEntropy + tr.entropyDelta)
+            peakEntropy = max(peakEntropy, matchEntropy)
+            actor.stress = max(0.0, min(100.0, actor.stress + tr.stressDelta))
+            players[playerId] = actor
+            if let tk = tr.traceKind {
+                applyTrace(kind: tk, intensity: tr.traceIntensity, sourceActorId: playerId, cat: "player", id: playerId)
+            }
+            if tr.damagesDoor,
+               let nearDoor = scenario.map.doors.min(by: { hypot($0.x - actor.x, $0.y - actor.y) < hypot($1.x - actor.x, $1.y - actor.y) }),
+               var dState = doors[nearDoor.id], dState.isLocked {
+                dState.isLocked = false
+                dState.lockExpiresAt = nil
+                doors[nearDoor.id] = dState
+            }
+        }
+    }
+
     private func applyTrace(kind: String, intensity: Double, sourceActorId: String?, cat: String, id: String) {
         let key = ContactTransferEngine.entityKey(category: cat, id: id)
         entityTraces[key] = ContactTransferEngine.apply(kind: kind, intensity: intensity, sourceActorId: sourceActorId, now: matchTime, to: entityTraces[key] ?? [])
+        let lid = "lin_\(sourceActorId ?? "env")_\(kind)_\(Int((matchTime / 20.0).rounded()))"
+        let sample = ForensicLineageEngine.makeSample(lineageId: lid, kind: kind, originActorId: sourceActorId, purity: 1.0, now: matchTime)
+        entityLineages[key] = ForensicLineageEngine.layerSample(sample, onto: entityLineages[key] ?? [])
     }
 
     private func transferContact(catA: String, idA: String, catB: String, idB: String, rate: Double = 0.42) {
@@ -3660,9 +3858,66 @@ public actor MatchEngine {
         let res = ContactTransferEngine.transfer(tracesA: entityTraces[keyA] ?? [], tracesB: entityTraces[keyB] ?? [], transferRate: rate, now: matchTime)
         if !res.transferredKinds.isEmpty {
             traceTransferEvents += 1
+            // Mirror top lineage fingerprint across contacted entities for same-source forensic matching
+            if let topA = entityLineages[keyA]?.first {
+                entityLineages[keyB] = ForensicLineageEngine.layerSample(topA, onto: entityLineages[keyB] ?? [])
+            }
+            if let topB = entityLineages[keyB]?.first {
+                entityLineages[keyA] = ForensicLineageEngine.layerSample(topB, onto: entityLineages[keyA] ?? [])
+            }
         }
         if res.updatedA.isEmpty { entityTraces.removeValue(forKey: keyA) } else { entityTraces[keyA] = res.updatedA }
         if res.updatedB.isEmpty { entityTraces.removeValue(forKey: keyB) } else { entityTraces[keyB] = res.updatedB }
+    }
+
+    private func handleCompareLineage(playerId: String, catA: String, idA: String, catB: String, idB: String) -> CommandOutcome {
+        guard let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false, message: "当前无法比对")
+        }
+        guard !(catA == catB && idA == idB) else {
+            return CommandOutcome(accepted: false, message: "请选择两个不同对象进行同源比对")
+        }
+        guard canReachEntity(actor: actor, category: catA, entityId: idA, allowInRoundtable: true),
+              canReachEntity(actor: actor, category: catB, entityId: idB, allowInRoundtable: true) else {
+            return CommandOutcome(accepted: false, message: "距离过远无法比对")
+        }
+        guard spendFocus(for: playerId, kind: .lineageCompare) else {
+            return CommandOutcome(accepted: false, message: "⚡ 专注度不足")
+        }
+        let sA = entityLineages[ContactTransferEngine.entityKey(category: catA, id: idA)] ?? []
+        let sB = entityLineages[ContactTransferEngine.entityKey(category: catB, id: idB)] ?? []
+        guard let match = ForensicLineageEngine.compare(samplesA: sA, samplesB: sB), match.isSameSource else {
+            return CommandOutcome(accepted: true, message: "🔬 未发现同源残留")
+        }
+        if var mutP = players[playerId] {
+            mutP.focus = ScarcityEngine.refundForDeduction(current: mutP.focus, amount: 18.0)
+            players[playerId] = mutP
+        }
+        let pct = Int((match.similarity * 100).rounded())
+        let tag = match.hasHiddenLayer ? "（疑似被假血覆盖）" : (match.isContaminated ? "（样本轻微污染）" : "")
+        pushFeed("🧬 同源匹配 \(pct)%\(tag)！")
+        return CommandOutcome(accepted: true, message: "🧬 同源匹配 \(pct)%\(tag)")
+    }
+
+    private func handleRelaySignal(playerId: String, signalId: String, intent: DiffusionIntent, overrideRoomId: String?) -> CommandOutcome {
+        guard let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let sig = diffusedSignals.first(where: { $0.id == signalId }) else {
+            return CommandOutcome(accepted: false, message: "未找到可传播的信号")
+        }
+        guard spendFocus(for: playerId, kind: .relaySignal) else {
+            return CommandOutcome(accepted: false, message: "⚡ 专注度不足")
+        }
+        let relayed = InformationDiffusionEngine.relay(sig, via: playerId, intent: intent, entropy: matchEntropy, overrideRoomId: overrideRoomId)
+        diffusedSignals.append(relayed)
+        if diffusedSignals.contains(where: { $0.id != relayed.id && InformationDiffusionEngine.isForkContradiction($0, relayed) }) {
+            applyEntropy(.conflictDetected)
+        }
+        if intent == .spin {
+            applyEntropy(.forgery)
+        }
+        return CommandOutcome(accepted: true, message: "📡 信号已扩散（第 \(relayed.hopCount) 跳）")
     }
 
     private func entityWorldPosition(category: String, entityId: String) -> Point2D? {
@@ -3717,8 +3972,12 @@ public actor MatchEngine {
         guard canReachEntity(actor: actor, category: category, entityId: entityId, allowInRoundtable: true) else {
             return CommandOutcome(accepted: false, message: "离目标太远，无法近距离查验残留")
         }
+        guard spendFocus(for: playerId, kind: .inspectTrace) else {
+            return CommandOutcome(accepted: false, message: "⚡ 专注度不足，暂时无法查验残留")
+        }
         let key = ContactTransferEngine.entityKey(category: category, id: entityId)
         let traces = entityTraces[key] ?? []
+        evaluateDominoReactions(for: playerId, extraEnvTags: ["contact"], targetTags: Set(traces.map(\.kind)))
         let targetName: String
         switch category {
         case "player":
@@ -3753,11 +4012,16 @@ public actor MatchEngine {
         guard let existing = entityTraces[key], !existing.isEmpty else {
             return CommandOutcome(accepted: true, message: "表面已经很干净了。")
         }
+        guard spendFocus(for: playerId, kind: .scrubTrace) else {
+            return CommandOutcome(accepted: false, message: "⚡ 专注度不足，暂时无法擦净残留")
+        }
         let scrubRisk = riskProfile(for: actor, baseNoiseRadius: 105)
         if !(category == "player" && entityId == playerId), let top = existing.first {
             applyTrace(kind: top.kind, intensity: min(0.35, top.intensity * 0.30 * scrubRisk.traceTransferMultiplier), sourceActorId: top.sourceActorId, cat: "player", id: playerId)
         }
+        evaluateDominoReactions(for: playerId, extraEnvTags: ["contact"], targetTags: Set(existing.map(\.kind)))
         entityTraces.removeValue(forKey: key)
+        entityLineages.removeValue(forKey: key)
         if phase == .freeRoam {
             emitSoundRipple(x: actor.x, y: actor.y, label: "刷刷", radius: scrubRisk.effectiveNoiseRadius, colorHex: "#B0BEC5", duration: 1.2)
             recordFact(subject: actor, verb: .wipedTrace, roomId: actor.roomId, isPublic: false)
@@ -3886,8 +4150,8 @@ public actor MatchEngine {
         }.count
         return [
             "🌡 局势峰值熵值：\(Int(peakEntropy.rounded()))（\(peakPhase.icon) \(peakPhase.displayName)）",
-            "🧬 实体接触转移：累计触发 \(traceTransferEvents) 次，收官仍有 \(dirtyCount) 处残留痕迹",
-            "🌫 认知失真度：全夜 \(worldFacts.count) 条客观事实中，约 \(blurredCount) 条在中远距离下产生模糊偏差",
+            "🧬 实体接触转移：累计 \(traceTransferEvents) 次 · 连锁反应 \(dominoTriggerCount) 次 · 残留 \(dirtyCount) 处",
+            "🌫 认知失真度：全夜 \(worldFacts.count) 条客观事实中，约 \(blurredCount) 条产生模糊偏差 · 传播信号 \(diffusedSignals.count) 条",
             "📜 契约博弈：履约 \(contractFulfilledCount) 份 · 违约 \(contractBreachCount) 份（活跃待结 \(universalContracts.filter { $0.status == .active }.count) 份）"
         ]
     }
@@ -3943,10 +4207,18 @@ public actor MatchEngine {
             .filter({ hypot($0.x - worldX, $0.y - worldY) <= 58 })
             .min(by: { hypot($0.x - worldX, $0.y - worldY) < hypot($1.x - worldX, $1.y - worldY) }) {
             if hypot(actor.x - target.x, actor.y - target.y) <= interactRange + 32 {
+                guard spendFocus(for: playerId, kind: .plantOrForge) else {
+                    return CommandOutcome(accepted: false, message: "⚡ 专注度不足，暂时无法偷塞")
+                }
                 item.location = .player(playerId: target.id)
                 item.lastTouchedBy = playerId
                 item.tags.insert("planted")
                 items[itemId] = item
+                let dragRisk = riskProfile(for: actor, baseNoiseRadius: 85)
+                transferContact(catA: "player", idA: playerId, catB: "item", idB: itemId, rate: 0.42 * dragRisk.traceTransferMultiplier)
+                transferContact(catA: "item", idA: itemId, catB: "player", idB: target.id, rate: 0.45 * dragRisk.traceTransferMultiplier)
+                let plantTags = Set((entityTraces[ContactTransferEngine.entityKey(category: "item", id: itemId)] ?? []).map(\.kind)).union(item.tags)
+                evaluateDominoReactions(for: playerId, extraEnvTags: ["contact"], targetTags: plantTags)
                 bumpPlant(playerId)
                 recordHighlight(kind: "plant", actor: actor.displayName, target: "\(target.displayName)的口袋", item: item.name, x: target.x, y: target.y)
                 checkObjectiveCompletion(for: playerId, action: .plantItemElsewhere, itemId: itemId)
@@ -3967,6 +4239,9 @@ public actor MatchEngine {
         item.location = .floor(roomId: dropRoom, x: dropX, y: dropY)
         item.lastTouchedBy = playerId
         items[itemId] = item
+        transferContact(catA: "player", idA: playerId, catB: "item", idB: itemId, rate: 0.30)
+        let dropTags = Set((entityTraces[ContactTransferEngine.entityKey(category: "item", id: itemId)] ?? []).map(\.kind)).union(item.tags)
+        evaluateDominoReactions(for: playerId, extraEnvTags: ["contact"], targetTags: dropTags)
         emitSoundRipple(x: dropX, y: dropY, label: "哐当!", radius: 175, colorHex: "#FFAB91", duration: 1.9)
         return CommandOutcome(accepted: true, message: "手滑了！「\(item.name)」哐当掉在脚边！")
     }
@@ -4078,6 +4353,9 @@ public actor MatchEngine {
         if aimDist > 96 {
             lastPhotoTime[playerId] = matchTime - 4.0
             return CommandOutcome(accepted: false, message: "咔嚓！手抖歪了，没框住目标！")
+        }
+        guard spendFocus(for: playerId, kind: .snapPhoto) else {
+            return CommandOutcome(accepted: false, message: "⚡ 专注度不足，暂时无法抓拍")
         }
         let blurry = aimDist > 52
         lastPhotoTime[playerId] = matchTime

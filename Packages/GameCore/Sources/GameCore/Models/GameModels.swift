@@ -337,6 +337,7 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
     public var credibility: Int
     public var urgency: ActionUrgency
     public var stress: Double
+    public var focus: Double
     public var stats: PlayerStats
     public var score: Int
 
@@ -388,6 +389,7 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
         self.credibility = FactEngine.maxCredibility
         self.urgency = .normal
         self.stress = 0.0
+        self.focus = ScarcityEngine.startingFocus
         self.stats = PlayerStats()
         self.score = 0
     }
@@ -875,6 +877,9 @@ public struct PlayerView: Codable, Sendable, Identifiable, Equatable {
     public let urgency: ActionUrgency
     public let stress: Double
     public let traceKinds: [String]
+    public let focus: Double
+    public let crowdHeat: Double
+    public let lineageColorHex: String?
 }
 
 public struct ObjectiveRevealEntry: Codable, Sendable, Identifiable, Equatable {
@@ -1080,6 +1085,9 @@ public struct GameSnapshot: Codable, Sendable, Equatable {
     public let observedFacts: [ObservedFact]
     public let contracts: [UniversalContract]
     public let traceSummaryByKey: [String: [String]]
+    public let diffusedSignals: [DiffusedSignal]
+    public let anchoredTargetId: String?
+    public let matchedLineageKeys: [String]
     public let replay: ReplayLog?
     public let feedMessages: [String]
 }
@@ -1151,5 +1159,7 @@ public enum GameCommand: Codable, Sendable, Equatable {
     case respondContract(contractId: String, accept: Bool)
     case inspectEntityTraces(category: String, entityId: String)
     case scrubEntityTraces(category: String, entityId: String)
+    case compareLineage(catA: String, idA: String, catB: String, idB: String)
+    case relaySignal(signalId: String, intent: DiffusionIntent, overrideRoomId: String?)
     case returnToLobby
 }

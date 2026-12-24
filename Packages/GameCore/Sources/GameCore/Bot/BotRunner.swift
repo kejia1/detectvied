@@ -100,11 +100,22 @@ public struct BotRunner: Sendable {
                    Int.random(in: 0..<100) < 35 {
                     _ = await engine.handleCommand(.scrubEntityTraces(category: "player", entityId: id), from: id)
                 } else if !p.isKiller,
+                          p.focus >= 20,
                           let dirtyKey = snap.traceSummaryByKey.keys.first(where: { $0.hasPrefix("door:") || $0.hasPrefix("item:") }),
                           Int.random(in: 0..<100) < 22 {
                     let parts = dirtyKey.split(separator: ":", maxSplits: 1).map(String.init)
                     if parts.count == 2 {
-                        _ = await engine.handleCommand(.inspectEntityTraces(category: parts[0], entityId: parts[1]), from: id)
+                        let dirtyKeys = Array(snap.traceSummaryByKey.keys.filter { $0 != dirtyKey })
+                        if p.focus >= 25,
+                           let otherKey = dirtyKeys.first,
+                           Int.random(in: 0..<100) < 40 {
+                            let otherParts = otherKey.split(separator: ":", maxSplits: 1).map(String.init)
+                            if otherParts.count == 2 {
+                                _ = await engine.handleCommand(.compareLineage(catA: parts[0], idA: parts[1], catB: otherParts[0], idB: otherParts[1]), from: id)
+                            }
+                        } else {
+                            _ = await engine.handleCommand(.inspectEntityTraces(category: parts[0], entityId: parts[1]), from: id)
+                        }
                     }
                 }
 
@@ -218,7 +229,7 @@ public struct BotRunner: Sendable {
                 // 5. Opportunistic social drama: snap stained/panicking guests, propose alliances, report corpses!
                 if let nearOther = snap.players.first(where: { $0.id != id && $0.status == .alive && $0.x > 0 && hypot($0.x - p.x, $0.y - p.y) < 120 }) {
                     let hasSuspiciousTell = nearOther.isPanicking || !nearOther.stains.isEmpty || nearOther.visibleAct != nil
-                    if hasSuspiciousTell && Int.random(in: 0..<100) < 42 {
+                    if hasSuspiciousTell && p.focus >= 20 && Int.random(in: 0..<100) < 42 {
                         _ = await engine.handleCommand(.snapPhoto(targetPlayerId: nearOther.id), from: id)
                     } else if hypot(nearOther.x - p.x, nearOther.y - p.y) < 92 && Int.random(in: 0..<100) < (p.isKiller ? 18 : 14) {
                         _ = await engine.handleCommand(.proposePact(targetPlayerId: nearOther.id), from: id)
@@ -302,6 +313,14 @@ public struct BotRunner: Sendable {
                    let third = candidates.first(where: { $0.id != partner.id }) ?? candidates.first {
                     let cKind = Bool.random() ? "doNotObject" : "voteFor"
                     _ = await engine.handleCommand(.proposeContract(counterpartyId: partner.id, stakeItemId: nil, conditionKind: cKind, targetPlayerId: third.id), from: id)
+                }
+                // 4c. Relay observed signals through InformationDiffusionEngine (killers spin, innocents relay faithfully)
+                if p.focus >= 20,
+                   let signal = snap.diffusedSignals.first(where: { !$0.chain.contains(id) && $0.hopCount < InformationDiffusionEngine.maxHops }),
+                   Int.random(in: 0..<100) < 22 {
+                    let intent: DiffusionIntent = p.isKiller ? .spin : .faithful
+                    let overrideRoom: String? = p.isKiller ? scenario.map.rooms.first(where: { $0.id != signal.roomId })?.id : nil
+                    _ = await engine.handleCommand(.relaySignal(signalId: signal.id, intent: intent, overrideRoomId: overrideRoom), from: id)
                 }
                 // 5. Smart vote using subjective observedFacts + suspicion + silence deals + strategic betrayals!
                 if rt.votes[id] == nil {

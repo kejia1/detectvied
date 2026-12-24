@@ -81,6 +81,7 @@ public final class WorldScene: SKScene {
     public var onClickTakeFromContainer: ((String, String) -> Void)?
     public var onClickDoor: ((String, Bool) -> Void)?
     public var onClickFixture: ((FixtureDef) -> Void)?
+    public var onCompareLineage: ((String, String, String, String) -> Void)?
     public var onViewfinderChanged: ((Bool) -> Void)?
 
     // Hover frame + physical prompt cue
@@ -927,15 +928,40 @@ public final class WorldScene: SKScene {
 
     private func syncDoors(_ states: [DoorState]) {
         let traceKeys = latestSnapshot?.traceSummaryByKey ?? [:]
+        let matchedKeys = Set(latestSnapshot?.matchedLineageKeys ?? [])
         for ds in states {
             guard let node = doorNodes[ds.id] else { continue }
             let isDirty = traceKeys["door:\(ds.id)"] != nil
+            let isMatched = matchedKeys.contains("door:\(ds.id)")
             if ds.isLocked {
                 node.color = PixelArtFactory.color(hex: "#C62828", alpha: 0.92)
             } else if isDirty {
                 node.color = PixelArtFactory.color(hex: "#AD1457", alpha: 0.65)
             } else {
                 node.color = PixelArtFactory.color(hex: "#6B543E", alpha: 0.25)
+            }
+            let existingMatch = node.childNode(withName: "lineageMatchRing")
+            if isMatched {
+                let ring: SKNode
+                if let existing = existingMatch {
+                    ring = existing
+                } else {
+                    let created = SKShapeNode(rectOf: CGSize(width: node.size.width + 10, height: node.size.height + 10), cornerRadius: 5)
+                    created.name = "lineageMatchRing"
+                    created.strokeColor = PixelArtFactory.color(hex: "#18FFFF", alpha: 0.95)
+                    created.fillColor = .clear
+                    created.lineWidth = 2.2
+                    created.zPosition = 2
+                    created.run(.repeatForever(.sequence([
+                        .fadeAlpha(to: 0.35, duration: 0.45),
+                        .fadeAlpha(to: 1.0, duration: 0.45)
+                    ])))
+                    node.addChild(created)
+                    ring = created
+                }
+                ring.isHidden = false
+            } else {
+                existingMatch?.isHidden = true
             }
         }
     }
@@ -1083,6 +1109,7 @@ public final class WorldScene: SKScene {
 
     private func syncItems(_ items: [EvidenceItem]) {
         let traceKeys = latestSnapshot?.traceSummaryByKey ?? [:]
+        let matchedKeys = Set(latestSnapshot?.matchedLineageKeys ?? [])
         var activeFloorIDs = Set<String>()
         for item in items {
             guard case .floor(_, let x, let y) = item.location else { continue }
@@ -1107,6 +1134,7 @@ public final class WorldScene: SKScene {
                 node = created
             }
             let isDirty = traceKeys["item:\(item.id)"] != nil
+            let isMatched = matchedKeys.contains("item:\(item.id)")
             let existingHalo = node.childNode(withName: "traceHalo")
             if isDirty && existingHalo == nil {
                 let halo = SKShapeNode(circleOfRadius: 12)
@@ -1119,6 +1147,29 @@ public final class WorldScene: SKScene {
             } else {
                 existingHalo?.isHidden = !isDirty
             }
+            let existingMatch = node.childNode(withName: "lineageMatchRing")
+            if isMatched {
+                let ring: SKNode
+                if let existing = existingMatch {
+                    ring = existing
+                } else {
+                    let created = SKShapeNode(circleOfRadius: 17)
+                    created.name = "lineageMatchRing"
+                    created.strokeColor = PixelArtFactory.color(hex: "#18FFFF", alpha: 0.95)
+                    created.fillColor = .clear
+                    created.lineWidth = 2.0
+                    created.zPosition = -2
+                    created.run(.repeatForever(.sequence([
+                        .group([.scale(to: 1.18, duration: 0.45), .fadeAlpha(to: 0.45, duration: 0.45)]),
+                        .group([.scale(to: 0.96, duration: 0.45), .fadeAlpha(to: 1.0, duration: 0.45)])
+                    ])))
+                    node.addChild(created)
+                    ring = created
+                }
+                ring.isHidden = false
+            } else {
+                existingMatch?.isHidden = true
+            }
         }
         for (id, node) in itemNodes where !activeFloorIDs.contains(id) {
             node.isHidden = true
@@ -1126,6 +1177,7 @@ public final class WorldScene: SKScene {
     }
 
     private func syncActors(_ players: [PlayerView], isBlackout: Bool) {
+        let matchedKeys = Set(latestSnapshot?.matchedLineageKeys ?? [])
         var seen = Set<String>()
         for p in players {
             seen.insert(p.id)
@@ -1136,6 +1188,28 @@ public final class WorldScene: SKScene {
             } else {
                 container = SKNode()
                 container.zPosition = 22
+                let focusRing = SKShapeNode(circleOfRadius: 23)
+                focusRing.name = "focusRing"
+                focusRing.strokeColor = PixelArtFactory.color(hex: "#18FFFF", alpha: 0.55)
+                focusRing.fillColor = .clear
+                focusRing.lineWidth = 2.0
+                focusRing.zPosition = -2
+                focusRing.isHidden = true
+                container.addChild(focusRing)
+
+                let lineageMatchRing = SKShapeNode(circleOfRadius: 28)
+                lineageMatchRing.name = "lineageMatchRing"
+                lineageMatchRing.strokeColor = PixelArtFactory.color(hex: "#18FFFF", alpha: 0.95)
+                lineageMatchRing.fillColor = .clear
+                lineageMatchRing.lineWidth = 2.2
+                lineageMatchRing.zPosition = -3
+                lineageMatchRing.isHidden = true
+                lineageMatchRing.run(.repeatForever(.sequence([
+                    .group([.scale(to: 1.14, duration: 0.45), .fadeAlpha(to: 0.35, duration: 0.45)]),
+                    .group([.scale(to: 0.96, duration: 0.45), .fadeAlpha(to: 1.0, duration: 0.45)])
+                ])))
+                container.addChild(lineageMatchRing)
+
                 let sprite = SKSpriteNode()
                 sprite.name = "sprite"
                 sprite.size = CGSize(width: 24, height: 36)
@@ -1248,6 +1322,23 @@ public final class WorldScene: SKScene {
                 traceDot.isHidden = p.traceKinds.isEmpty || (isBlackout && p.id != localPlayerId)
             }
 
+            if let focusRing = container.childNode(withName: "focusRing") as? SKShapeNode {
+                let showFocus = (p.id == localPlayerId && p.status == .alive)
+                focusRing.isHidden = !showFocus
+                if showFocus {
+                    let ratio = CGFloat(max(0.0, min(1.0, p.focus / ScarcityEngine.maxFocus)))
+                    let hex = ratio >= 0.55 ? "#18FFFF" : (ratio >= 0.25 ? "#FFD54F" : "#FF5252")
+                    focusRing.strokeColor = PixelArtFactory.color(hex: hex, alpha: 0.25 + ratio * 0.55)
+                    focusRing.lineWidth = 1.2 + ratio * 1.4
+                    focusRing.setScale(0.86 + ratio * 0.20)
+                }
+            }
+
+            if let matchRing = container.childNode(withName: "lineageMatchRing") as? SKShapeNode {
+                let showMatch = matchedKeys.contains("player:\(p.id)") && !(isBlackout && p.id != localPlayerId)
+                matchRing.isHidden = !showMatch
+            }
+
             if let label = container.childNode(withName: "label") as? SKLabelNode {
                 let badge = p.isDetective ? "🏅" : (p.status == .jailed ? "⛓" : (p.status == .dead ? "👻" : ""))
                 let mic = speakingPlayerIds.contains(p.id) ? "🔊" : ""
@@ -1341,11 +1432,11 @@ public final class WorldScene: SKScene {
 
     // MARK: - Keyboard Handling (Local Event Monitor + ↑↓←→ / WASD — immune to SwiftUI focus loss!)
 
-    private static let gameKeyCodes: Set<UInt16> = [123, 124, 125, 126, 0, 1, 2, 13, 3, 14, 49, 37, 12, 5, 40, 15, 46, 53, 8, 18, 19, 20, 35, 9, 11, 17]
+    private static let gameKeyCodes: Set<UInt16> = [123, 124, 125, 126, 0, 1, 2, 13, 3, 14, 49, 37, 12, 5, 40, 15, 46, 53, 8, 18, 19, 20, 35, 9, 11, 17, 7]
 
-    private func spawnTaskSparks(at point: CGPoint) {
+    private func spawnTaskSparks(at point: CGPoint, hex: String = "#FFD54F") {
         for _ in 0..<5 {
-            let spark = SKSpriteNode(color: PixelArtFactory.color(hex: "#FFD54F"), size: CGSize(width: 4, height: 4))
+            let spark = SKSpriteNode(color: PixelArtFactory.color(hex: hex), size: CGSize(width: 4, height: 4))
             spark.position = point
             spark.zPosition = 78
             guidanceLayer.addChild(spark)
@@ -1355,6 +1446,55 @@ public final class WorldScene: SKScene {
                 .group([.moveBy(x: dx, y: dy, duration: 0.25), .fadeOut(withDuration: 0.25)]),
                 .removeFromParent()
             ]))
+        }
+    }
+
+    private func triggerCompareLineage(explicitTarget: (cat: String, id: String, pos: CGPoint)? = nil) {
+        guard let snap = latestSnapshot, snap.phase == .freeRoam,
+              let me = snap.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive else { return }
+        let dirtyKeys = Set(snap.traceSummaryByKey.keys)
+        var candidates: [(cat: String, id: String, pos: CGPoint, dist: Double)] = []
+        for item in snap.items where dirtyKeys.contains("item:\(item.id)") {
+            if case .floor(_, let ix, let iy) = item.location {
+                let d = hypot(ix - me.x, iy - me.y)
+                if d <= 125 { candidates.append(("item", item.id, CGPoint(x: ix, y: iy), d)) }
+            }
+        }
+        for dDef in scenario.map.doors where dirtyKeys.contains("door:\(dDef.id)") {
+            let d = hypot(dDef.x - me.x, dDef.y - me.y)
+            if d <= 125 { candidates.append(("door", dDef.id, CGPoint(x: dDef.x, y: dDef.y), d)) }
+        }
+        for p in snap.players where p.id != me.id && p.status == .alive && p.x >= 0 && dirtyKeys.contains("player:\(p.id)") {
+            let d = hypot(p.x - me.x, p.y - me.y)
+            if d <= 125 { candidates.append(("player", p.id, CGPoint(x: p.x, y: p.y), d)) }
+        }
+        candidates.sort { $0.dist < $1.dist }
+
+        let meHasTrace = dirtyKeys.contains("player:\(me.id)")
+        if let explicit = explicitTarget {
+            if meHasTrace {
+                spawnTaskSparks(at: explicit.pos, hex: "#18FFFF")
+                SoundManager.shared.play(.click, volume: 0.72)
+                onCompareLineage?("player", me.id, explicit.cat, explicit.id)
+                return
+            } else if let other = candidates.first(where: { !($0.cat == explicit.cat && $0.id == explicit.id) }) {
+                spawnTaskSparks(at: explicit.pos, hex: "#18FFFF")
+                spawnTaskSparks(at: other.pos, hex: "#18FFFF")
+                SoundManager.shared.play(.click, volume: 0.72)
+                onCompareLineage?(explicit.cat, explicit.id, other.cat, other.id)
+                return
+            }
+        }
+        if meHasTrace, let first = candidates.first {
+            spawnTaskSparks(at: first.pos, hex: "#18FFFF")
+            SoundManager.shared.play(.click, volume: 0.72)
+            onCompareLineage?("player", me.id, first.cat, first.id)
+        } else if candidates.count >= 2 {
+            spawnTaskSparks(at: candidates[0].pos, hex: "#18FFFF")
+            spawnTaskSparks(at: candidates[1].pos, hex: "#18FFFF")
+            SoundManager.shared.play(.click, volume: 0.72)
+            onCompareLineage?(candidates[0].cat, candidates[0].id, candidates[1].cat, candidates[1].id)
         }
     }
 
@@ -1381,6 +1521,7 @@ public final class WorldScene: SKScene {
         case 9: return "V"
         case 11: return "B"
         case 17: return "T"
+        case 7: return "X"
         default: return "\(code)"
         }
     }
@@ -1439,6 +1580,8 @@ public final class WorldScene: SKScene {
             onGhostBoo?()
         case 17: // T: toss distraction pebble toward mouse cursor to emit fake sound ripple
             onTossDistraction?(Double(lastMouseWorld.x), Double(lastMouseWorld.y))
+        case 7: // X: compare residue lineage against nearest visible dirty entity
+            triggerCompareLineage()
         case 53: // Esc: cancel viewfinder or channeling task
             if isViewfinderActive {
                 isViewfinderActive = false
@@ -1491,6 +1634,25 @@ public final class WorldScene: SKScene {
             isPullingSlingshot = true
             updateSlingshotPreview(from: CGPoint(x: me.x, y: me.y), dragPoint: pt)
             return
+        }
+
+        // 2b. Alive Shift-click: compare residue lineage directly on clicked dirty entity (zero text card!)
+        if me.status == .alive && event.modifierFlags.contains(.shift) {
+            if let item = snap.items.first(where: {
+                if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - Double(pt.x), iy - Double(pt.y)) <= 28 }
+                return false
+            }), case .floor(_, let ix, let iy) = item.location {
+                triggerCompareLineage(explicitTarget: ("item", item.id, CGPoint(x: ix, y: iy)))
+                return
+            }
+            if let d = scenario.map.doors.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 38 }) {
+                triggerCompareLineage(explicitTarget: ("door", d.id, CGPoint(x: d.x, y: d.y)))
+                return
+            }
+            if let target = snap.players.first(where: { $0.id != me.id && $0.status == .alive && $0.x >= 0 && hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 28 }) {
+                triggerCompareLineage(explicitTarget: ("player", target.id, CGPoint(x: target.x, y: target.y)))
+                return
+            }
         }
 
         // 3. Alive direct-click: floor item pickup (must click on the item itself!)

@@ -126,6 +126,11 @@ struct RoundtableCanvasView: View {
                     .frame(maxWidth: max(260, seatRx * 1.05), maxHeight: max(130, seatRy * 0.90))
                     .position(tableCenter)
 
+                // Diegetic Signal Orbs & Forked Contradiction Arcs along the felt rim (zero text cards!)
+                if !snapshot.diffusedSignals.isEmpty {
+                    signalOrbsOverlay(center: tableCenter, rx: seatRx * 0.56, ry: seatRy * 0.52)
+                }
+
                 // Seated Pixel Portraits Around the Oval Table
                 ForEach(Array(snapshot.players.enumerated()), id: \.element.id) { idx, p in
                     let pt = seatPoints[idx]
@@ -559,6 +564,61 @@ struct RoundtableCanvasView: View {
     }
 
     @ViewBuilder
+    private func signalOrbsOverlay(center: CGPoint, rx: CGFloat, ry: CGFloat) -> some View {
+        let orbs = Array(snapshot.diffusedSignals.suffix(8))
+        let orbPts = orbs.enumerated().map { idx, _ -> CGPoint in
+            let angle = (Double(idx) / Double(max(1, orbs.count))) * (Double.pi * 2) + Double.pi * 0.15
+            return CGPoint(x: center.x + CGFloat(cos(angle)) * rx, y: center.y + CGFloat(sin(angle)) * ry)
+        }
+        ZStack {
+            Canvas { ctx, _ in
+                for i in 0..<orbs.count {
+                    for j in (i + 1)..<orbs.count {
+                        if InformationDiffusionEngine.isForkContradiction(orbs[i], orbs[j]) {
+                            var path = Path()
+                            path.move(to: orbPts[i])
+                            let mid = CGPoint(x: center.x, y: center.y)
+                            path.addQuadCurve(to: orbPts[j], control: mid)
+                            ctx.stroke(
+                                path,
+                                with: .color(Color.pink.opacity(0.78)),
+                                style: StrokeStyle(lineWidth: 1.8, lineCap: .round, dash: [4, 4])
+                            )
+                        }
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+
+            ForEach(Array(orbs.enumerated()), id: \.element.id) { idx, sig in
+                let isMutated = sig.isMutated || sig.reliability < 0.40
+                let orbColor: Color = isMutated ? .pink : (sig.reliability >= 0.65 ? .cyan : .yellow)
+                let size: CGFloat = 10.0 + CGFloat(sig.reliability) * 6.0
+                Circle()
+                    .fill(orbColor.opacity(0.88))
+                    .frame(width: size, height: size)
+                    .overlay(
+                        Circle()
+                            .stroke(Color.white.opacity(0.75), lineWidth: sig.hopCount > 0 ? 1.5 : 0.8)
+                    )
+                    .shadow(color: orbColor.opacity(isMutated ? 0.9 : 0.55), radius: isMutated ? 8 : 4)
+                    .position(orbPts[idx])
+                    .onTapGesture {
+                        guard me?.status == .alive else { return }
+                        SoundManager.shared.play(.click, volume: 0.6)
+                        session.send(.relaySignal(signalId: sig.id, intent: .faithful, overrideRoomId: nil))
+                    }
+                    .onLongPressGesture(minimumDuration: 0.45) {
+                        guard me?.status == .alive else { return }
+                        let altRoom = scenario.map.rooms.first(where: { $0.id != sig.roomId })?.id
+                        SoundManager.shared.play(.paperWhoosh, volume: 0.72)
+                        session.send(.relaySignal(signalId: sig.id, intent: .spin, overrideRoomId: altRoom))
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func seatView(for p: PlayerView, isHovered: Bool) -> some View {
         let role = scenario.meta.roles.first(where: { $0.id == p.roleId })
         let suspicion = snapshot.roundtable?.suspicionScores[p.id] ?? 0
@@ -566,8 +626,12 @@ struct RoundtableCanvasView: View {
         let isSpeaking = voice.speakingPlayerIds.contains(p.id)
         let isSelected = (selectedSuspectId == p.id)
         let expr: PortraitExpression = p.stains.contains(.clownNose) ? .clown : ((suspicion >= 50 || voteCount >= 2) ? .sweating : .normal)
-        let ringColor: Color = isHovered ? .yellow : (isSpeaking ? .green : (suspicion >= 70 ? .red : (isSelected ? .orange : .white.opacity(0.25))))
+        let isAnchored = (snapshot.anchoredTargetId == p.id)
+        let hasCrowdHeat = p.crowdHeat > 0.15 || isAnchored
+        let ringColor: Color = isHovered ? .yellow : (isSpeaking ? .green : (isAnchored ? .red : (hasCrowdHeat ? .orange : (suspicion >= 70 ? .red : (isSelected ? .orange : .white.opacity(0.25))))))
         let silenced = me?.silencedAgainstPlayerIds.contains(p.id) == true
+        let focusRatio = max(0.0, min(1.0, p.focus / ScarcityEngine.maxFocus))
+        let litFocusPips = Int((focusRatio * 3.0).rounded(.up))
 
         VStack(spacing: 3) {
             ZStack(alignment: .topTrailing) {
@@ -577,7 +641,11 @@ struct RoundtableCanvasView: View {
                         .resizable()
                         .frame(width: 56, height: 56)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ringColor, lineWidth: isHovered ? 3.5 : 2))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(ringColor, lineWidth: isHovered ? 3.5 : (isAnchored ? 3.0 : (hasCrowdHeat ? 2.5 : 2.0)))
+                        )
+                        .shadow(color: hasCrowdHeat ? (isAnchored ? .red.opacity(0.65) : .orange.opacity(0.45 * p.crowdHeat)) : .clear, radius: isAnchored ? 10 : 6)
                 }
                 if voteCount > 0 {
                     Text("\(voteCount)票")
@@ -607,6 +675,15 @@ struct RoundtableCanvasView: View {
                             .foregroundColor(idx < p.credibility ? .yellow : .gray.opacity(0.6))
                     }
                 }
+                if p.id == session.localPlayerId && p.status == .alive {
+                    HStack(spacing: 1.5) {
+                        ForEach(0..<3, id: \.self) { idx in
+                            Circle()
+                                .fill(idx < litFocusPips ? (focusRatio < 0.3 ? Color.red : (focusRatio < 0.6 ? Color.yellow : Color.cyan)) : Color.gray.opacity(0.35))
+                                .frame(width: 4.5, height: 4.5)
+                        }
+                    }
+                }
                 if p.credibility == 0 {
                     Text("📣破产")
                         .font(.system(size: 7.5, weight: .black))
@@ -625,6 +702,22 @@ struct RoundtableCanvasView: View {
                 if !p.traceKinds.isEmpty {
                     Text("🧬")
                         .font(.system(size: 8))
+                        .onTapGesture {
+                            guard let me, me.status == .alive, p.id != me.id else { return }
+                            SoundManager.shared.play(.click, volume: 0.65)
+                            session.send(.compareLineage(catA: "player", idA: me.id, catB: "player", idB: p.id))
+                        }
+                }
+                if let hex = p.lineageColorHex {
+                    Circle()
+                        .fill(Color(nsColor: PixelArtFactory.color(hex: hex)))
+                        .frame(width: 7, height: 7)
+                        .overlay(Circle().stroke(Color.white.opacity(0.75), lineWidth: 0.8))
+                        .onTapGesture {
+                            guard let me, me.status == .alive, p.id != me.id else { return }
+                            SoundManager.shared.play(.click, volume: 0.65)
+                            session.send(.compareLineage(catA: "player", idA: me.id, catB: "player", idB: p.id))
+                        }
                 }
             }
 
@@ -653,6 +746,10 @@ struct RoundtableCanvasView: View {
         }
         .padding(6)
         .background(isHovered ? Color.yellow.opacity(0.24) : Color.black.opacity(0.68))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(hasCrowdHeat ? (isAnchored ? Color.red.opacity(0.75) : Color.orange.opacity(0.55 * p.crowdHeat)) : Color.clear, lineWidth: isAnchored ? 2.0 : 1.4)
+        )
         .cornerRadius(10)
         .scaleEffect(isHovered ? 1.12 : 1.0)
         .onTapGesture { selectedSuspectId = p.id }

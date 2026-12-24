@@ -56,6 +56,7 @@ struct SpriteKitWorldView: NSViewRepresentable {
     let onClickTakeFromContainer: (String, String) -> Void
     let onClickDoor: (String, Bool) -> Void
     let onClickFixture: (FixtureDef) -> Void
+    let onCompareLineage: (String, String, String, String) -> Void
 
     func makeNSView(context: Context) -> FocusableSKView {
         let view = FocusableSKView()
@@ -103,6 +104,7 @@ struct SpriteKitWorldView: NSViewRepresentable {
         scene.onClickTakeFromContainer = onClickTakeFromContainer
         scene.onClickDoor = onClickDoor
         scene.onClickFixture = onClickFixture
+        scene.onCompareLineage = onCompareLineage
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -622,6 +624,9 @@ struct GameContainerView: View {
                             } else if f.hasCapability(.disguiseStation) {
                                 session.send(.swapShoes(fixtureId: f.id))
                             }
+                        },
+                        onCompareLineage: { catA, idA, catB, idB in
+                            session.send(.compareLineage(catA: catA, idA: idA, catB: catB, idB: idB))
                         }
                     )
 
