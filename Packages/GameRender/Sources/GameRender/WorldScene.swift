@@ -701,7 +701,7 @@ public final class WorldScene: SKScene {
         } else if let d = scenario.map.doors.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 84 }) {
             let locked = snapshot.doors.first(where: { $0.id == d.id })?.isLocked ?? false
             promptText = locked ? "[L] 解锁\(d.name)" : "[L] 反锁\(d.name)"
-        } else if let sr = scenario.map.fixtures.first(where: { $0.kind == "shoeRack" && hypot($0.x - me.x, $0.y - me.y) <= 88 }) {
+        } else if let sr = scenario.map.fixtures.first(where: { $0.hasCapability(.disguiseStation) && hypot($0.x - me.x, $0.y - me.y) <= 88 }) {
             promptText = "[V] 套假鞋套（\(sr.name)·5步假脚印）"
         }
 
@@ -830,16 +830,14 @@ public final class WorldScene: SKScene {
         for f in scenario.map.fixtures {
             let emoji: String
             let tint: String
-            switch f.kind {
-            case "fireplace": emoji = "🔥"; tint = "#BF360C"
-            case "clock": emoji = "🕰"; tint = "#8D6E63"
-            case "bell": emoji = "🔔"; tint = "#FBC02D"
-            case "fusebox": emoji = "⚡️"; tint = "#455A64"
-            case "shoeRack": emoji = "👢"; tint = "#6D4C41"
-            case "vent": emoji = "🕳"; tint = "#263238"
-            case "objectiveDesk": emoji = "📜"; tint = "#A1887F"
-            default: emoji = "📻"; tint = "#546E7A"
-            }
+            if f.hasCapability(.destroyStation) { emoji = "🔥"; tint = "#BF360C" }
+            else if f.hasCapability(.clockTamper) { emoji = "🕰"; tint = "#8D6E63" }
+            else if f.hasCapability(.meetingBell) { emoji = "🔔"; tint = "#FBC02D" }
+            else if f.hasCapability(.powerSwitch) { emoji = "⚡️"; tint = "#455A64" }
+            else if f.hasCapability(.disguiseStation) { emoji = "👢"; tint = "#6D4C41" }
+            else if f.hasCapability(.ventPass) { emoji = "🕳"; tint = "#263238" }
+            else if f.hasCapability(.dropOff) { emoji = "📜"; tint = "#A1887F" }
+            else { emoji = "📻"; tint = "#546E7A" }
             let base = SKSpriteNode(color: PixelArtFactory.color(hex: tint), size: CGSize(width: 26, height: 22))
             base.position = CGPoint(x: f.x, y: f.y)
             base.zPosition = 10
@@ -851,7 +849,7 @@ public final class WorldScene: SKScene {
             icon.zPosition = 12
             base.addChild(icon)
 
-            if f.kind == "bell" {
+            if f.hasCapability(.meetingBell) {
                 // Big Oak Roundtable visual under the bell
                 let table = SKShapeNode(ellipseOf: CGSize(width: 112, height: 64))
                 table.fillColor = PixelArtFactory.color(hex: "#3E2723")

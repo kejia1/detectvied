@@ -299,6 +299,7 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
     public var fakeFootprintCharge: Int
     public var ghostBet: GhostBet?
     public var lastKillTime: Double
+    public var credibility: Int
     public var stats: PlayerStats
     public var score: Int
 
@@ -346,6 +347,7 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
         self.fakeFootprintCharge = 0
         self.ghostBet = nil
         self.lastKillTime = -999
+        self.credibility = FactEngine.maxCredibility
         self.stats = PlayerStats()
         self.score = 0
     }
@@ -681,6 +683,10 @@ public struct RoundtableState: Codable, Sendable, Equatable {
     public var detectiveSearchUsed: Bool
     public var impeachVotes: Set<String>
     public var searchBannerText: String?
+    public var detectedConflicts: [FactConflict]
+    public var linkedPairIds: Set<String>
+    public var lastLinkBanner: String?
+    public var lastLinkSeq: Int
     public var phaseEndsAt: Double
 
     public init(callerId: String, isFinalVote: Bool, phaseEndsAt: Double) {
@@ -699,6 +705,10 @@ public struct RoundtableState: Codable, Sendable, Equatable {
         self.detectiveSearchUsed = false
         self.impeachVotes = []
         self.searchBannerText = nil
+        self.detectedConflicts = []
+        self.linkedPairIds = []
+        self.lastLinkBanner = nil
+        self.lastLinkSeq = 0
         self.phaseEndsAt = phaseEndsAt
     }
 }
@@ -742,6 +752,7 @@ public struct PlayerView: Codable, Sendable, Identifiable, Equatable {
     public let isSpooked: Bool
     public let ghostBet: GhostBet?
     public let ghostPrankPoints: Int
+    public let credibility: Int
 }
 
 public struct ObjectiveRevealEntry: Codable, Sendable, Identifiable, Equatable {
@@ -899,6 +910,7 @@ public struct GameSnapshot: Codable, Sendable, Equatable {
     public let paperPlanes: [PaperPlaneEntity]
     public let doorTugs: [DoorTugState]
     public let soundRipples: [SoundRipple]
+    public let factCount: Int
     public let replay: ReplayLog?
     public let feedMessages: [String]
 }
@@ -960,5 +972,6 @@ public enum GameCommand: Codable, Sendable, Equatable {
     case scrubDecal(decalId: Int, amount: Double)
     case advanceTaskProgress(delta: Double, sloppy: Bool)
     case snapPhotoAimed(worldX: Double, worldY: Double)
+    case linkEvidencePair(presentedIdA: String, presentedIdB: String)
     case returnToLobby
 }

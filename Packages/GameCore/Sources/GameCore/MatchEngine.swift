@@ -56,6 +56,8 @@ public actor MatchEngine {
     private var doorTugs: [String: DoorTugState] = [:]
     private var soundRipples: [SoundRipple] = []
     private var nextRippleID: Int = 1
+    private var worldFacts: [WorldFact] = []
+    private var nextFactID: Int = 1
     private var feedMessages: [String] = []
     private let ghostNoteTemplates: [String] = [
         "小心刚跟你擦肩的人，他袖口不干净。",
@@ -369,6 +371,9 @@ public actor MatchEngine {
 
         case .snapPhotoAimed(let worldX, let worldY):
             return handleSnapPhotoAimed(playerId: playerId, worldX: worldX, worldY: worldY)
+
+        case .linkEvidencePair(let presentedIdA, let presentedIdB):
+            return handleLinkEvidencePair(playerId: playerId, presentedIdA: presentedIdA, presentedIdB: presentedIdB)
         }
     }
 
@@ -382,6 +387,19 @@ public actor MatchEngine {
         if phaseTimer > 0 { phaseTimer = max(0, phaseTimer - dt) }
         if !soundRipples.isEmpty {
             soundRipples.removeAll { matchTime >= $0.expiresAt }
+        }
+        // Universal map-agnostic trace decay (footprints & fake trails fade over time unless scrubbed)
+        if phase == .freeRoam && !decals.isEmpty {
+            var remainingDecals: [DecalRecord] = []
+            remainingDecals.reserveCapacity(decals.count)
+            for var d in decals {
+                let rate = SensorySystem.decalDecayPerSecond(kind: d.kind, isFakeFootprint: d.isFakeFootprint)
+                d.opacity -= rate * dt
+                if d.opacity > 0.10 {
+                    remainingDecals.append(d)
+                }
+            }
+            decals = remainingDecals
         }
 
         if let end = announcementEndsAt as Double?, matchTime >= end {
@@ -537,7 +555,8 @@ public actor MatchEngine {
                     fakeFootprintCharge: isSelf ? p.fakeFootprintCharge : 0,
                     isSpooked: p.spookedUntil > matchTime,
                     ghostBet: (isSelf || phase == .replaySummary) ? p.ghostBet : nil,
-                    ghostPrankPoints: p.stats.ghostPrankPoints
+                    ghostPrankPoints: p.stats.ghostPrankPoints,
+                    credibility: p.credibility
                 ))
             } else {
                 // In roundtable/lobby we always include all players; during freeRoam keep minimal roster entry off-screen hidden
@@ -571,7 +590,8 @@ public actor MatchEngine {
                     fakeFootprintCharge: 0,
                     isSpooked: false,
                     ghostBet: nil,
-                    ghostPrankPoints: 0
+                    ghostPrankPoints: 0,
+                    credibility: (phase == .roundtable || phase == .replaySummary) ? p.credibility : FactEngine.maxCredibility
                 ))
             }
         }
@@ -678,7 +698,14 @@ public actor MatchEngine {
             activeTaskProgress: myProgress,
             paperPlanes: paperPlanes,
             doorTugs: Array(doorTugs.values),
-            soundRipples: soundRipples,
+            soundRipples: SensorySystem.visibleRipples(
+                ripples: soundRipples,
+                listenerPos: origin,
+                isOmniListener: isOmniView,
+                doorDefs: scenario.map.doors,
+                doorStates: doors
+            ),
+            factCount: worldFacts.count,
             replay: phase == .replaySummary ? lastReplay : nil,
             feedMessages: Array(feedMessages.suffix(8))
         )
@@ -799,12 +826,15 @@ public actor MatchEngine {
             p.lastGhostDoorTime = -999
             p.lastGhostPlaneTime = -999
             p.lastGhostScareTime = -999
+            p.credibility = FactEngine.maxCredibility
             p.score = 0
             p.stats = PlayerStats()
             kept[pid] = p
         }
         players = kept
         soundRipples = []
+        worldFacts = []
+        nextFactID = 1
         pushFeed("已返回大厅，等待下一局开始。")
         return CommandOutcome(accepted: true)
     }
@@ -1266,8 +1296,8 @@ public actor MatchEngine {
         guard var item = items[itemId], item.location == .player(playerId: playerId) else {
             return CommandOutcome(accepted: false, message: "你身上没有这件物品")
         }
-        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.kind == "fireplace" }) else {
-            return CommandOutcome(accepted: false, message: "这里不是壁炉/灶台")
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.hasCapability(.destroyStation) }) else {
+            return CommandOutcome(accepted: false, message: "这里无法销毁证物")
         }
         guard hypot(p.x - f.x, p.y - f.y) <= interactRange else {
             return CommandOutcome(accepted: false, message: "离壁炉太远")
@@ -1372,7 +1402,7 @@ public actor MatchEngine {
         guard phase == .freeRoam, var p = players[playerId], p.status == .alive else {
             return CommandOutcome(accepted: false)
         }
-        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.kind == "shoeRack" }),
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.hasCapability(.disguiseStation) }),
               let rawShoe = f.payload, let newShoe = ShoeType(rawValue: rawShoe) else {
             return CommandOutcome(accepted: false)
         }
@@ -1391,17 +1421,18 @@ public actor MatchEngine {
         guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
             return CommandOutcome(accepted: false)
         }
-        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.kind == "clock" }) else {
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.hasCapability(.clockTamper) }) else {
             return CommandOutcome(accepted: false)
         }
         guard hypot(p.x - f.x, p.y - f.y) <= interactRange else {
-            return CommandOutcome(accepted: false, message: "离挂钟太远")
+            return CommandOutcome(accepted: false, message: "离目标太远")
         }
         clockOffsetSec -= 1800 // -30 min
         bumpAction(playerId)
+        recordFact(subject: p, verb: .tamperedTime, roomId: f.roomId, isPublic: true)
         recordHighlight(kind: "tamperClock", actor: p.displayName, target: nil, item: nil, x: f.x, y: f.y)
         checkObjectiveCompletion(for: playerId, action: .tamperClock, fixtureId: fixtureId)
-        return CommandOutcome(accepted: true, message: "已将大挂钟拨慢 30 分钟！")
+        return CommandOutcome(accepted: true, message: "已将时间拨慢 30 分钟！")
     }
 
     private func handleTogglePower(playerId: String, fixtureId: String) -> CommandOutcome {
@@ -1409,7 +1440,7 @@ public actor MatchEngine {
             return CommandOutcome(accepted: false)
         }
         // Alive players need proximity; jailed/ghosts can tamper cellar fusebox once per cooldown!
-        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.kind == "fusebox" }) else {
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.hasCapability(.powerSwitch) }) else {
             return CommandOutcome(accepted: false)
         }
         if p.status == .alive && hypot(p.x - f.x, p.y - f.y) > interactRange {
@@ -1417,6 +1448,7 @@ public actor MatchEngine {
         }
         if !isBlackout {
             triggerBlackout(duration: 18, headline: "有人偷偷拉断了总电闸！全屋瞬间漆黑！")
+            recordFact(subject: p, verb: .triggeredPower, roomId: f.roomId, isPublic: true)
             recordHighlight(kind: "blackout", actor: p.displayName, target: nil, item: nil, x: f.x, y: f.y)
             checkObjectiveCompletion(for: playerId, action: .triggerBlackout, fixtureId: fixtureId)
         } else {
@@ -1505,27 +1537,27 @@ public actor MatchEngine {
             )
 
         case .tamperClock:
-            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "clock" })
+            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.hasCapability(.clockTamper) })
             guard let f else { return nil }
             return ObjectiveGuidance(
                 objectiveId: obj.id, title: obj.title,
                 targetRoomId: f.roomId, targetRoomName: roomName(f.roomId),
                 targetLabel: f.name, targetX: f.x, targetY: f.y,
-                actionHint: "按 [F] 拨慢大挂钟（趁没人）"
+                actionHint: "按 [F] 篡改时间记录（趁没人）"
             )
 
         case .swapShoes:
-            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "shoeRack" })
+            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.hasCapability(.disguiseStation) })
             guard let f else { return nil }
             return ObjectiveGuidance(
                 objectiveId: obj.id, title: obj.title,
                 targetRoomId: f.roomId, targetRoomName: roomName(f.roomId),
                 targetLabel: f.name, targetX: f.x, targetY: f.y,
-                actionHint: "按 [F] 偷换鞋子（趁没人）"
+                actionHint: "按 [F] 伪装鞋印（趁没人）"
             )
 
         case .triggerBlackout:
-            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "fusebox" })
+            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.hasCapability(.powerSwitch) })
             guard let f else { return nil }
             return ObjectiveGuidance(
                 objectiveId: obj.id, title: obj.title,
@@ -1539,13 +1571,13 @@ public actor MatchEngine {
                let step1 = itemGuidance(itemId, stepPrefix: "第一步：") {
                 return step1
             }
-            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "fireplace" })
+            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.hasCapability(.destroyStation) })
             guard let f else { return nil }
             return ObjectiveGuidance(
                 objectiveId: obj.id, title: obj.title,
                 targetRoomId: f.roomId, targetRoomName: roomName(f.roomId),
                 targetLabel: f.name, targetX: f.x, targetY: f.y,
-                actionHint: "按 [F] 烧毁证物（趁没人）"
+                actionHint: "按 [F] 销毁证物（趁没人）"
             )
 
         case .stashItemInContainer:
@@ -1563,7 +1595,7 @@ public actor MatchEngine {
             )
 
         case .deliverItemToFixture:
-            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "objectiveDesk" })
+            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.hasCapability(.dropOff) })
             guard let f else { return nil }
             return ObjectiveGuidance(
                 objectiveId: obj.id, title: obj.title,
@@ -1824,20 +1856,20 @@ public actor MatchEngine {
                 _ = handleWipeDecal(playerId: playerId, decalId: d.id)
             }
         case .tamperClock:
-            if let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "clock" }) {
+            if let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.hasCapability(.clockTamper) }) {
                 _ = handleTamperClock(playerId: playerId, fixtureId: f.id)
             }
         case .swapShoes:
-            if let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "shoeRack" }) {
+            if let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.hasCapability(.disguiseStation) }) {
                 _ = handleSwapShoes(playerId: playerId, fixtureId: f.id)
             }
         case .triggerBlackout:
-            if let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "fusebox" }) {
+            if let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.hasCapability(.powerSwitch) }) {
                 _ = handleTogglePower(playerId: playerId, fixtureId: f.id)
             }
         case .burnItem:
             let itemId = obj.targetItemId ?? items.values.first(where: { $0.location == .player(playerId: playerId) })?.id
-            let fix = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "fireplace" })
+            let fix = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.hasCapability(.destroyStation) })
             if let iid = itemId, let fid = fix?.id {
                 _ = handleBurnItem(playerId: playerId, itemId: iid, fixtureId: fid)
             }
@@ -1849,7 +1881,7 @@ public actor MatchEngine {
             }
         case .deliverItemToFixture:
             let itemId = obj.targetItemId ?? items.values.first(where: { $0.location == .player(playerId: playerId) })?.id
-            let fix = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "objectiveDesk" })
+            let fix = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.hasCapability(.dropOff) })
             if let iid = itemId, let fid = fix?.id {
                 _ = handleDeliverItem(playerId: playerId, itemId: iid, fixtureId: fid)
             }
@@ -2222,7 +2254,13 @@ public actor MatchEngine {
             targetRoleId: card.targetRoleId
         )
         rt.presented.append(entry)
-        rt.suspicionScores[card.targetPlayerId, default: 0] = min(100, rt.suspicionScores[card.targetPlayerId, default: 0] + 38)
+        let weight = FactEngine.credibilityWeight(for: actor.credibility)
+        let boosted = Int((38.0 * weight).rounded())
+        rt.suspicionScores[card.targetPlayerId, default: 0] = min(100, rt.suspicionScores[card.targetPlayerId, default: 0] + boosted)
+        if let target = players[card.targetPlayerId] {
+            recordFact(subject: target, verb: .snappedPhoto, itemId: card.id, itemName: displayAct, roomId: roomIdForName(displayRoom), isForged: card.isForged && !card.stickerTorn, isPublic: true)
+        }
+        rt.detectedConflicts = FactEngine.analyzePublicConflicts(facts: worldFacts, doors: scenario.map.doors, clockOffsetSec: clockOffsetSec)
         roundtable = rt
         announce("📸 \(actor.displayName) 拍桌甩出把柄卡：「[\(card.clockTimeText) \(displayRoom)] 撞见 \(card.targetPlayerName) \(displayAct)！」")
         recordHighlight(kind: "present", actor: actor.displayName, target: card.targetPlayerName, item: "抓现行把柄卡", x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
@@ -2273,10 +2311,16 @@ public actor MatchEngine {
             canTestBlood: item.tags.contains("bloody") || item.hasFakeBlood
         )
         rt.presented.append(entry)
+        let weight = FactEngine.credibilityWeight(for: actor.credibility)
         if let tid = targetId {
-            let delta = EvidenceRelations.suspicionDelta(bestStrength: best, tags: item.tags)
+            let baseDelta = EvidenceRelations.suspicionDelta(bestStrength: best, tags: item.tags)
+            let delta = max(1, Int((Double(baseDelta) * weight).rounded()))
             rt.suspicionScores[tid, default: 0] = min(100, rt.suspicionScores[tid, default: 0] + delta)
+            if let targetP = players[tid] {
+                recordFact(subject: targetP, verb: .accused, itemId: item.id, itemName: item.name, roomId: targetP.roomId, tags: item.tags, isForged: item.hasFakeBlood, isPublic: true)
+            }
         }
+        rt.detectedConflicts = FactEngine.analyzePublicConflicts(facts: worldFacts, doors: scenario.map.doors, clockOffsetSec: clockOffsetSec)
         roundtable = rt
 
         let targetName = targetLabel ?? "全场"
@@ -2315,9 +2359,14 @@ public actor MatchEngine {
 
         rt.presented[idx].wasObjected = true
         let clearedTargetId = rt.presented[idx].targetPlayerId ?? playerId
-        let reduction = usedItemName != nil ? 30 : 18
+        let objWeight = FactEngine.credibilityWeight(for: actor.credibility)
+        let reduction = max(8, Int((Double(usedItemName != nil ? 30 : 18) * objWeight).rounded()))
+        let rebound = max(6, Int((16.0 * objWeight).rounded()))
         rt.suspicionScores[clearedTargetId] = max(0, (rt.suspicionScores[clearedTargetId] ?? 0) - reduction)
-        rt.suspicionScores[accuserId, default: 0] = min(100, rt.suspicionScores[accuserId, default: 0] + 16)
+        rt.suspicionScores[accuserId, default: 0] = min(100, rt.suspicionScores[accuserId, default: 0] + rebound)
+        if usedItemName != nil {
+            crackCredibility(for: accuserId)
+        }
 
         let accuserName = players[accuserId]?.displayName ?? "对方"
         let shout = slogan.isEmpty ? "反对！你撒谎！" : slogan
@@ -2356,12 +2405,13 @@ public actor MatchEngine {
             announce(rt.searchBannerText!)
             recordHighlight(kind: "searchHit", actor: detective.displayName, target: target.displayName, item: found.name, x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
         } else {
-            // Detective loses badge + clown nose!
+            // Detective loses badge + clown nose + cracks credibility!
             detective.isDetective = false
             detective.stains.insert(.clownNose)
             detective.stats.searchesFailed += 1
+            detective.credibility = max(0, detective.credibility - 1)
             players[playerId] = detective
-            rt.searchBannerText = "🤡 翻车社死！\(target.displayName) 身上清白无物，侦探徽章当场碎裂！"
+            rt.searchBannerText = "🤡 翻车社死！\(target.displayName) 身上清白无物，侦探徽章与信用徽章同时碎裂！"
             announce(rt.searchBannerText!)
             recordHighlight(kind: "searchFail", actor: detective.displayName, target: target.displayName, item: nil, x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
         }
@@ -2563,9 +2613,9 @@ public actor MatchEngine {
         guard phase == .freeRoam, var p = players[playerId], p.status == .alive else {
             return CommandOutcome(accepted: false)
         }
-        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.kind == "shoeRack" }),
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.hasCapability(.disguiseStation) }),
               let rawShoe = f.payload, let fakeShoe = ShoeType(rawValue: rawShoe) else {
-            return CommandOutcome(accepted: false, message: "找不到鞋架")
+            return CommandOutcome(accepted: false, message: "找不到伪装点")
         }
         guard hypot(p.x - f.x, p.y - f.y) <= interactRange else {
             return CommandOutcome(accepted: false, message: "离鞋架太远")
@@ -2646,11 +2696,15 @@ public actor MatchEngine {
                 rt.suspicionScores[tid, default: 0] = max(0, rt.suspicionScores[tid, default: 0] - 26)
             }
             addStain(.clownNose, to: accuserId)
+            crackCredibility(for: accuserId)
             let forgerId = items[itemId]?.forgedByPlayerId ?? accuserId
             if var f = players[forgerId] {
                 f.stats.forgeryCaughtCount += 1
                 f.score = max(0, f.score - 20)
                 players[forgerId] = f
+            }
+            if let accuser = players[accuserId] {
+                recordFact(subject: accuser, verb: .bloodTested, itemId: itemId, itemName: itemName, roomId: accuser.roomId, isForged: true, isPublic: true)
             }
             rt.activeInspection = InspectionReveal(
                 seq: rt.inspectionSeq,
@@ -2724,10 +2778,14 @@ public actor MatchEngine {
                 rt.suspicionScores[tid, default: 0] = max(0, rt.suspicionScores[tid, default: 0] - 24)
             }
             addStain(.clownNose, to: accuserId)
+            crackCredibility(for: accuserId)
             if var f = players[accuserId] {
                 f.stats.forgeryCaughtCount += 1
                 f.score = max(0, f.score - 20)
                 players[accuserId] = f
+            }
+            if let accuser = players[accuserId] {
+                recordFact(subject: accuser, verb: .stickerRipped, itemId: cardId, itemName: "抓拍照片", roomId: roomIdForName(card.roomName), isForged: true, isPublic: true)
             }
             rt.activeInspection = InspectionReveal(
                 seq: rt.inspectionSeq,
@@ -2887,7 +2945,7 @@ public actor MatchEngine {
         guard var item = items[itemId], item.location == .player(playerId: playerId) else {
             return CommandOutcome(accepted: false, message: "口袋里没有这件物品")
         }
-        let ventDestRoomId = scenario.map.fixtures.first(where: { $0.kind == "vent" })?.payload ?? scenario.map.rooms.first?.id ?? p.roomId
+        let ventDestRoomId = scenario.map.fixtures.first(where: { $0.hasCapability(.ventPass) })?.payload ?? scenario.map.rooms.first?.id ?? p.roomId
         let targetPos = scenario.map.spawnPoints.first(where: { $0.roomId == ventDestRoomId }) ?? scenario.map.roundtableAnchor
         item.location = .floor(roomId: ventDestRoomId, x: targetPos.x + Double.random(in: -26...26), y: targetPos.y + Double.random(in: -26...26))
         items[itemId] = item
@@ -2945,6 +3003,97 @@ public actor MatchEngine {
                 doorTugs[doorId] = tug
             }
         }
+    }
+
+    // MARK: - Universal Core Helpers (4D Facts, Credibility Economy, Pair Linking)
+
+    private func roomIdForName(_ name: String) -> String {
+        scenario.map.rooms.first(where: { $0.name == name })?.id ?? "unknown"
+    }
+
+    private func recordFact(
+        subject: PlayerState,
+        verb: FactVerb,
+        itemId: String? = nil,
+        itemName: String? = nil,
+        roomId: String,
+        tags: Set<String> = [],
+        isForged: Bool = false,
+        isPublic: Bool = false
+    ) {
+        let rName = scenario.map.rooms.first(where: { $0.id == roomId })?.name ?? roomId
+        worldFacts.append(WorldFact(
+            id: "f_\(nextFactID)",
+            subjectPlayerId: subject.id,
+            subjectName: subject.displayName,
+            verb: verb,
+            itemId: itemId,
+            itemName: itemName,
+            roomId: roomId,
+            roomName: rName,
+            displayedClockSec: matchTime + clockOffsetSec,
+            realClockSec: matchTime,
+            tags: tags,
+            isForged: isForged,
+            isPublic: isPublic
+        ))
+        nextFactID += 1
+        if worldFacts.count > 120 {
+            worldFacts.removeFirst(worldFacts.count - 120)
+        }
+    }
+
+    private func crackCredibility(for playerId: String) {
+        guard var p = players[playerId] else { return }
+        p.credibility = max(0, p.credibility - 1)
+        players[playerId] = p
+    }
+
+    private func restoreCredibility(for playerId: String) {
+        guard var p = players[playerId] else { return }
+        p.credibility = min(FactEngine.maxCredibility, p.credibility + 1)
+        players[playerId] = p
+    }
+
+    private func handleLinkEvidencePair(playerId: String, presentedIdA: String, presentedIdB: String) -> CommandOutcome {
+        guard phase == .roundtable, var rt = roundtable, let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false, message: "只能在圆桌拼证物")
+        }
+        guard presentedIdA != presentedIdB,
+              let evA = rt.presented.first(where: { $0.id == presentedIdA }),
+              let evB = rt.presented.first(where: { $0.id == presentedIdB }) else {
+            return CommandOutcome(accepted: false, message: "找不到可关联的两件证物")
+        }
+        let pairKey = [presentedIdA, presentedIdB].sorted().joined(separator: "|")
+        guard !rt.linkedPairIds.contains(pairKey) else {
+            return CommandOutcome(accepted: false, message: "这两件证物已经连线过了")
+        }
+        guard let conflict = FactEngine.evaluatePresentedPair(
+            evA: evA,
+            evB: evB,
+            items: items,
+            players: players,
+            clockOffsetSec: clockOffsetSec
+        ) else {
+            return CommandOutcome(accepted: false, message: "这两件证物暂时拼不出明显关联")
+        }
+
+        rt.linkedPairIds.insert(pairKey)
+        if !rt.detectedConflicts.contains(where: { $0.id == conflict.id }) {
+            rt.detectedConflicts.insert(conflict, at: 0)
+        }
+        let weight = FactEngine.credibilityWeight(for: actor.credibility)
+        let boost = max(10, Int((Double(conflict.suspicionBoost) * weight).rounded()))
+        for pid in conflict.implicatedPlayerIds {
+            rt.suspicionScores[pid, default: 0] = min(100, rt.suspicionScores[pid, default: 0] + boost)
+        }
+        restoreCredibility(for: playerId)
+        rt.lastLinkBanner = "\(conflict.title) \(conflict.detail)"
+        rt.lastLinkSeq += 1
+        roundtable = rt
+        announce("\(conflict.title) \(actor.displayName) 拼出关键链条：\(conflict.detail)")
+        recordHighlight(kind: "present", actor: actor.displayName, target: conflict.implicatedPlayerIds.first.flatMap { players[$0]?.displayName }, item: conflict.title, x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
+        return CommandOutcome(accepted: true, message: conflict.title)
     }
 
     // MARK: - Diegetic Direct-Manipulation Handlers

@@ -27,6 +27,9 @@ struct RoundtableCanvasView: View {
     @State private var showBetrayalFlash: Bool = false
     @State private var lastSeenInspectionSeq: Int = 0
     @State private var activeInspectionReveal: InspectionReveal? = nil
+    @State private var linkingFromId: String? = nil
+    @State private var lastSeenLinkSeq: Int = 0
+    @State private var showLinkFlash: Bool = false
 
     init(session: GameSessionController, snapshot: GameSnapshot, scenario: ScenarioPack) {
         self.session = session
@@ -75,6 +78,8 @@ struct RoundtableCanvasView: View {
                     topBar
                     if let banner = snapshot.roundtable?.searchBannerText {
                         compactBanner(banner, bg: .orange.opacity(0.65), stroke: .yellow)
+                    } else if let linkBanner = snapshot.roundtable?.lastLinkBanner {
+                        compactBanner(linkBanner, bg: Color(red: 0.10, green: 0.34, blue: 0.56).opacity(0.92), stroke: .cyan)
                     } else if let objBanner = snapshot.roundtable?.lastObjectionBanner {
                         compactBanner(objBanner, bg: Color(red: 0.65, green: 0.10, blue: 0.10).opacity(0.92), stroke: .yellow)
                     } else if let betrayal = snapshot.roundtable?.betrayalBanner {
@@ -177,6 +182,20 @@ struct RoundtableCanvasView: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.pink, lineWidth: 5))
                     .rotationEffect(.degrees(4))
                     .shadow(color: .black.opacity(0.85), radius: 22)
+                } else if showLinkFlash {
+                    VStack(spacing: 6) {
+                        Text("🔗 闭环实锤！！")
+                            .font(.system(size: 46, weight: .black, design: .monospaced))
+                            .foregroundColor(.cyan)
+                        Text(snapshot.roundtable?.lastLinkBanner ?? "两条证据咬死真相！")
+                            .font(.system(.callout, design: .monospaced).bold())
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 30).padding(.vertical, 16)
+                    .background(Color(red: 0.06, green: 0.22, blue: 0.40).opacity(0.96))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan, lineWidth: 4))
+                    .rotationEffect(.degrees(-3))
+                    .shadow(color: .black.opacity(0.85), radius: 22)
                 } else if let reveal = activeInspectionReveal {
                     EvidenceInspectOverlay(reveal: reveal)
                         .id(reveal.seq)
@@ -225,6 +244,20 @@ struct RoundtableCanvasView: View {
                     if activeInspectionReveal?.seq == reveal.seq {
                         withAnimation(.easeOut(duration: 0.25)) { activeInspectionReveal = nil }
                     }
+                }
+            }
+        }
+        .onChange(of: snapshot.roundtable?.lastLinkSeq ?? 0) { _, newSeq in
+            if newSeq > lastSeenLinkSeq {
+                lastSeenLinkSeq = newSeq
+                SoundManager.shared.play(.deskSlam, volume: 0.92)
+                withAnimation(.spring(response: 0.14, dampingFraction: 0.28)) {
+                    showLinkFlash = true; slamShake = 14
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { slamShake = -10 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { slamShake = 0 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.55) {
+                    withAnimation(.easeOut(duration: 0.28)) { showLinkFlash = false }
                 }
             }
         }
@@ -321,10 +354,18 @@ struct RoundtableCanvasView: View {
                 .foregroundColor(p.status == .alive ? .white : .gray)
                 .lineLimit(1)
 
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Text("嫌\(suspicion)")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(suspicion >= 60 ? .red : .orange)
+                // Universal 3 Brass Credibility Badges!
+                HStack(spacing: 1) {
+                    ForEach(0..<FactEngine.maxCredibility, id: \.self) { idx in
+                        Text(idx < p.credibility ? "★" : "✕")
+                            .font(.system(size: 8.5, weight: .black))
+                            .foregroundColor(idx < p.credibility ? .yellow : .gray.opacity(0.6))
+                    }
+                }
                 if !p.stains.isEmpty {
                     Text(p.stains.first?.displayName ?? "")
                         .font(.system(size: 8))
@@ -358,15 +399,29 @@ struct RoundtableCanvasView: View {
     @ViewBuilder
     private var centerEvidenceMat: some View {
         let presented = snapshot.roundtable?.presented ?? []
+        let conflicts = snapshot.roundtable?.detectedConflicts ?? []
         if presented.isEmpty {
             Text("把底部物证 / 拍立得拖到嫌疑人头上\n即可「啪！」地拍上圆桌")
                 .font(.system(.caption, design: .monospaced).bold())
                 .foregroundColor(.white.opacity(0.45))
                 .multilineTextAlignment(.center)
         } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(Array(presented.enumerated()), id: \.element.id) { idx, ev in
+            VStack(spacing: 4) {
+                if !conflicts.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(conflicts.prefix(2)) { conflict in
+                            Text("\(conflict.title)")
+                                .font(.system(size: 9, weight: .black, design: .monospaced))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(conflict.isContradiction ? Color.red.opacity(0.85) : Color.cyan.opacity(0.85))
+                                .foregroundColor(conflict.isContradiction ? .yellow : .black)
+                                .cornerRadius(4)
+                        }
+                    }
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(Array(presented.enumerated()), id: \.element.id) { idx, ev in
                         let tilt = Double((idx % 3) - 1) * 3.5
                         let peelX = stickerDragX[ev.id] ?? 0
                         VStack(spacing: 3) {
@@ -441,17 +496,36 @@ struct RoundtableCanvasView: View {
                                         .buttonStyle(.borderedProminent)
                                         .tint(.teal)
                                     }
+                                    if presented.count >= 2 {
+                                        let isSource = (linkingFromId == ev.id)
+                                        Button(isSource ? "取消" : (linkingFromId != nil ? "🔗连这里" : "🔗连线")) {
+                                            if let first = linkingFromId {
+                                                if first == ev.id {
+                                                    linkingFromId = nil
+                                                } else {
+                                                    session.send(.linkEvidencePair(presentedIdA: first, presentedIdB: ev.id))
+                                                    linkingFromId = nil
+                                                }
+                                            } else {
+                                                linkingFromId = ev.id
+                                            }
+                                        }
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(isSource ? .gray : (linkingFromId != nil ? .cyan : .blue))
+                                    }
                                 }
                             }
                         }
                         .padding(6)
                         .background(ev.wasObjected ? Color.black.opacity(0.45) : Color.black.opacity(0.78))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(ev.canTestBlood && ev.inspectionState == "none" ? .pink : .yellow.opacity(0.65), lineWidth: 1.5))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(linkingFromId == ev.id ? .cyan : (ev.canTestBlood && ev.inspectionState == "none" ? .pink : .yellow.opacity(0.65)), lineWidth: linkingFromId == ev.id ? 2.5 : 1.5))
                         .cornerRadius(6)
                         .rotationEffect(.degrees(tilt))
                     }
                 }
                 .padding(.horizontal, 8)
+            }
             }
         }
     }

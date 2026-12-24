@@ -795,6 +795,13 @@ struct GameContainerView: View {
                         if me.isDetective {
                             Text("🏅").font(.system(size: 10))
                         }
+                        HStack(spacing: 0.5) {
+                            ForEach(0..<FactEngine.maxCredibility, id: \.self) { idx in
+                                Text(idx < me.credibility ? "★" : "✕")
+                                    .font(.system(size: 8.5, weight: .black))
+                                    .foregroundColor(idx < me.credibility ? .yellow : .gray.opacity(0.6))
+                            }
+                        }
                         if !me.stains.isEmpty {
                             Text("💧\(me.stains.count)")
                                 .font(.system(size: 9, weight: .black))
@@ -1102,7 +1109,7 @@ struct GameContainerView: View {
                 if let f = scenario.map.fixtures.first {
                     keyCap("F", "制造动静(\(f.name))")
                 }
-                if let fuse = scenario.map.fixtures.first(where: { $0.kind == "fusebox" }) {
+                if let fuse = scenario.map.fixtures.first(where: { $0.hasCapability(.powerSwitch) }) {
                     Button("⚡️ 拉电闸停电") { session.send(.togglePower(fixtureId: fuse.id)) }
                         .buttonStyle(.borderedProminent)
                         .tint(.purple)
@@ -1124,7 +1131,7 @@ struct GameContainerView: View {
                 if me?.isKillerRevealed == true || myItems.contains(where: { $0.tags.contains("sharp") || $0.tags.contains("murderWeapon") || $0.kind == "weapon" }) {
                     keyCap("K", "灭口")
                 }
-                if let me, scenario.map.fixtures.contains(where: { $0.kind == "shoeRack" && hypot($0.x - me.x, $0.y - me.y) <= 95 }) {
+                if let me, scenario.map.fixtures.contains(where: { $0.hasCapability(.disguiseStation) && hypot($0.x - me.x, $0.y - me.y) <= 95 }) {
                     keyCap("V", "假鞋套")
                 }
                 Spacer()
@@ -1192,20 +1199,22 @@ struct GameContainerView: View {
                   let cItem = snapshot.items.first(where: { $0.location == .container(containerId: c.id) }) {
             session.send(.takeItemFromContainer(itemId: cItem.id, containerId: c.id))
         } else if let f = scenario.map.fixtures.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 84 }) {
-            switch f.kind {
-            case "clock": session.send(.tamperClock(fixtureId: f.id))
-            case "fusebox": session.send(.togglePower(fixtureId: f.id))
-            case "shoeRack": session.send(.swapShoes(fixtureId: f.id))
-            case "bell": session.send(.ringBell)
-            case "fireplace":
+            if f.hasCapability(.clockTamper) {
+                session.send(.tamperClock(fixtureId: f.id))
+            } else if f.hasCapability(.powerSwitch) {
+                session.send(.togglePower(fixtureId: f.id))
+            } else if f.hasCapability(.disguiseStation) {
+                session.send(.swapShoes(fixtureId: f.id))
+            } else if f.hasCapability(.meetingBell) {
+                session.send(.ringBell)
+            } else if f.hasCapability(.destroyStation) {
                 if let burnable = myItems.first(where: { $0.tags.contains("flammable") }) ?? myItems.first {
                     session.send(.burnItem(itemId: burnable.id, fixtureId: f.id))
                 }
-            case "objectiveDesk":
+            } else if f.hasCapability(.dropOff) {
                 if let item = myItems.first {
                     session.send(.deliverItem(itemId: item.id, fixtureId: f.id))
                 }
-            default: break
             }
         }
     }
@@ -1276,7 +1285,7 @@ struct GameContainerView: View {
 
     private func performFakeShoeCover() {
         guard let me, me.status == .alive,
-              let sr = scenario.map.fixtures.first(where: { $0.kind == "shoeRack" && hypot($0.x - me.x, $0.y - me.y) <= 95 }) else {
+              let sr = scenario.map.fixtures.first(where: { $0.hasCapability(.disguiseStation) && hypot($0.x - me.x, $0.y - me.y) <= 95 }) else {
             return
         }
         session.send(.equipFakeShoeCover(fixtureId: sr.id))
