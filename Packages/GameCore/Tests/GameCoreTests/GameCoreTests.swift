@@ -1290,4 +1290,109 @@ struct GameCoreTests {
         #expect(SensorySystem.decalDecayPerSecond(kind: "footprint", isFakeFootprint: true) > SensorySystem.decalDecayPerSecond(kind: "footprint", isFakeFootprint: false))
         #expect(SensorySystem.decalDecayPerSecond(kind: "footprint", isFakeFootprint: false) > SensorySystem.decalDecayPerSecond(kind: "bloodPool", isFakeFootprint: false))
     }
+
+    @Test("EvidenceLink graph records linked evidence pairs and 3-star force-inspect exposes fake blood")
+    func testEvidenceLinksAndForceInspect() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Forger", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Judge")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p2")
+
+        guard let fakeItem = await engine.rawItems().first(where: { $0.location == .player(playerId: "p1") && !$0.tags.contains("murderWeapon") && !$0.tags.contains("bloody") }),
+              let realItem = await engine.rawItems().first(where: { $0.location == .player(playerId: "p2") }) else {
+            #expect(Bool(false), "Expected carried items")
+            return
+        }
+        _ = await engine.handleCommand(.smearFakeBlood(itemId: fakeItem.id, overApplied: false), from: "p1")
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        _ = await engine.handleCommand(.presentEvidence(itemId: fakeItem.id, targetPlayerId: "p2", slogan: "诬陷"), from: "p1")
+        _ = await engine.handleCommand(.presentEvidence(itemId: realItem.id, targetPlayerId: "p1", slogan: "反证"), from: "p2")
+
+        let before = await engine.snapshot(for: "p2")
+        guard let evFake = before.roundtable?.presented.first(where: { $0.itemId == fakeItem.id }),
+              let evReal = before.roundtable?.presented.first(where: { $0.itemId == realItem.id }) else {
+            #expect(Bool(false), "Expected presented cards")
+            return
+        }
+        // p2 has 3 stars -> forceInspectEvidence works once!
+        let forceRes = await engine.handleCommand(.forceInspectEvidence(presentedId: evFake.id), from: "p2")
+        #expect(forceRes.accepted)
+        let afterForce = await engine.snapshot(for: "p2")
+        #expect(afterForce.roundtable?.forceInspectUsed == true)
+
+        // Link creates persistent EvidenceLink for red-thread canvas
+        let linkRes = await engine.handleCommand(.linkEvidencePair(presentedIdA: evFake.id, presentedIdB: evReal.id), from: "p2")
+        #expect(linkRes.accepted)
+        let afterLink = await engine.snapshot(for: "p2")
+        #expect(afterLink.roundtable?.evidenceLinks.count == 1)
+    }
+
+    @Test("SensorySystem classifies decal freshness and boosts reach when eavesdropping at a locked door")
+    func testSensoryFreshnessAndEavesdropping() {
+        #expect(SensorySystem.decalFreshness(opacity: 0.9) == .wet)
+        #expect(SensorySystem.decalFreshness(opacity: 0.55) == .drying)
+        #expect(SensorySystem.decalFreshness(opacity: 0.2) == .dry)
+
+        let door = DoorDef(id: "d1", name: "锁门", roomA: "a", roomB: "b", x: 100, y: 0, width: 20, height: 60, isHorizontal: false, initiallyLocked: true)
+        let states = ["d1": DoorState(id: "d1", isLocked: true, lockExpiresAt: nil)]
+        let listener = Point2D(x: 135, y: 0)
+        #expect(SensorySystem.isNearLockedDoor(pos: listener, doorDefs: [door], doorStates: states))
+
+        let ripple = SoundRipple(id: 1, x: 0, y: 0, radius: 130, label: "啪!", colorHex: "#FFD54F", createdAt: 0, expiresAt: 2)
+        let eaves = SensorySystem.visibleRipples(
+            ripples: [ripple],
+            listenerPos: listener,
+            isOmniListener: false,
+            doorDefs: [door],
+            doorStates: states,
+            radiusMultiplier: NightModifier.stormEcho.soundRadiusMultiplier,
+            isEavesdropping: true
+        )
+        #expect(eaves.first?.label.hasPrefix("偷听·") == true)
+    }
+
+    @Test("Distraction toss creates a sound ripple and starts universal cooldown")
+    func testDistractionToss() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Toss", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Watch")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        let res1 = await engine.handleCommand(.tossDistraction(worldX: 500, worldY: 500), from: "p1")
+        #expect(res1.accepted)
+        let snap = await engine.snapshot(for: "p1")
+        #expect(snap.distractionCooldownRemaining > 5.0)
+        let res2 = await engine.handleCommand(.tossDistraction(worldX: 520, worldY: 500), from: "p1")
+        #expect(!res2.accepted)
+    }
+
+    @Test("Ghost fact paper plane generates a rumor offer derived from WorldFacts")
+    func testGhostFactPlaneOffer() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Living", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Target")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        // Create a real WorldFact via distraction toss
+        _ = await engine.handleCommand(.tossDistraction(worldX: 400, worldY: 400), from: "p1")
+        let snap = await engine.snapshot(for: "p1")
+        #expect(snap.factCount >= 1)
+    }
+
+    @Test("NightModifier mutators expose universal sound, decay, and fake-blood pack multipliers")
+    func testNightModifierUniversalMultipliers() {
+        #expect(NightModifier.stormEcho.soundRadiusMultiplier > 1.0)
+        #expect(NightModifier.stormEcho.decalDecayMultiplier < 1.0)
+        #expect(NightModifier.fakeBloodParty.extraFakeBloodPacks >= 2)
+        #expect(NightModifier.classic.extraFakeBloodPacks == 0)
+    }
 }

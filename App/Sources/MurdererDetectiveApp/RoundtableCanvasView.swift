@@ -5,6 +5,13 @@ import GameRender
 
 // MARK: - Top-Down Physical Roundtable Push-and-Slam Canvas (No Dropdown Forms!)
 
+struct EvidenceCardCenterKey: PreferenceKey {
+    static var defaultValue: [String: CGPoint] { [:] }
+    static func reduce(value: inout [String: CGPoint], nextValue: () -> [String: CGPoint]) {
+        value.merge(nextValue(), uniquingKeysWith: { $1 })
+    }
+}
+
 struct RoundtableCanvasView: View {
     @ObservedObject var session: GameSessionController
     @ObservedObject private var voice: VoiceChatManager
@@ -28,8 +35,12 @@ struct RoundtableCanvasView: View {
     @State private var lastSeenInspectionSeq: Int = 0
     @State private var activeInspectionReveal: InspectionReveal? = nil
     @State private var linkingFromId: String? = nil
+    @State private var linkingDragPoint: CGPoint? = nil
+    @State private var cardCenters: [String: CGPoint] = [:]
     @State private var lastSeenLinkSeq: Int = 0
     @State private var showLinkFlash: Bool = false
+    @State private var lastSeenRedemptionSeq: Int = 0
+    @State private var showRedemptionFlash: Bool = false
 
     init(session: GameSessionController, snapshot: GameSnapshot, scenario: ScenarioPack) {
         self.session = session
@@ -182,6 +193,20 @@ struct RoundtableCanvasView: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.pink, lineWidth: 5))
                     .rotationEffect(.degrees(4))
                     .shadow(color: .black.opacity(0.85), radius: 22)
+                } else if showRedemptionFlash {
+                    VStack(spacing: 6) {
+                        Text("✨ 绝地洗白！！")
+                            .font(.system(size: 46, weight: .black, design: .monospaced))
+                            .foregroundColor(.yellow)
+                        Text(snapshot.roundtable?.redemptionBanner ?? "铁证逆转全场口碑！")
+                            .font(.system(.callout, design: .monospaced).bold())
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 34).padding(.vertical, 18)
+                    .background(Color(red: 0.48, green: 0.34, blue: 0.03).opacity(0.96))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.yellow, lineWidth: 5))
+                    .rotationEffect(.degrees(2))
+                    .shadow(color: .yellow.opacity(0.65), radius: 26)
                 } else if showLinkFlash {
                     VStack(spacing: 6) {
                         Text("🔗 闭环实锤！！")
@@ -258,6 +283,20 @@ struct RoundtableCanvasView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { slamShake = 0 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.55) {
                     withAnimation(.easeOut(duration: 0.28)) { showLinkFlash = false }
+                }
+            }
+        }
+        .onChange(of: snapshot.roundtable?.redemptionSeq ?? 0) { _, newSeq in
+            if newSeq > lastSeenRedemptionSeq {
+                lastSeenRedemptionSeq = newSeq
+                SoundManager.shared.play(.objection, volume: 0.96)
+                withAnimation(.spring(response: 0.15, dampingFraction: 0.30)) {
+                    showRedemptionFlash = true; slamShake = 16
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { slamShake = -12 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.27) { slamShake = 0 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.85) {
+                    withAnimation(.easeOut(duration: 0.30)) { showRedemptionFlash = false }
                 }
             }
         }
@@ -358,13 +397,22 @@ struct RoundtableCanvasView: View {
                 Text("嫌\(suspicion)")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(suspicion >= 60 ? .red : .orange)
-                // Universal 3 Brass Credibility Badges!
+                // Universal 3 Brass Credibility Badges + dramatic 0-star / 3-star indicators!
                 HStack(spacing: 1) {
                     ForEach(0..<FactEngine.maxCredibility, id: \.self) { idx in
                         Text(idx < p.credibility ? "★" : "✕")
                             .font(.system(size: 8.5, weight: .black))
                             .foregroundColor(idx < p.credibility ? .yellow : .gray.opacity(0.6))
                     }
+                }
+                if p.credibility == 0 {
+                    Text("📣破产")
+                        .font(.system(size: 7.5, weight: .black))
+                        .foregroundColor(.pink)
+                } else if p.credibility >= FactEngine.maxCredibility {
+                    Text("👑金字")
+                        .font(.system(size: 7.5, weight: .black))
+                        .foregroundColor(.yellow)
                 }
                 if !p.stains.isEmpty {
                     Text(p.stains.first?.displayName ?? "")
@@ -400,8 +448,12 @@ struct RoundtableCanvasView: View {
     private var centerEvidenceMat: some View {
         let presented = snapshot.roundtable?.presented ?? []
         let conflicts = snapshot.roundtable?.detectedConflicts ?? []
-        if presented.isEmpty {
-            Text("把底部物证 / 拍立得拖到嫌疑人头上\n即可「啪！」地拍上圆桌")
+        let links = snapshot.roundtable?.evidenceLinks ?? []
+        let sharedRumors = snapshot.roundtable?.sharedRumors ?? []
+        let unsharedRumors = snapshot.ghostRumors.filter { r in !sharedRumors.contains(where: { $0.id == r.id }) }
+        let canForceInspect = (me?.credibility ?? 0) >= FactEngine.maxCredibility && (snapshot.roundtable?.forceInspectUsed == false) && me?.status == .alive
+        if presented.isEmpty && sharedRumors.isEmpty && unsharedRumors.isEmpty {
+            Text("把底部物证 / 拍立得拖到嫌疑人头上\n即可「啪！」地拍上圆桌\n（把两张桌上证物互拖，直接拉出红线铁证！）")
                 .font(.system(.caption, design: .monospaced).bold())
                 .foregroundColor(.white.opacity(0.45))
                 .multilineTextAlignment(.center)
@@ -419,115 +471,221 @@ struct RoundtableCanvasView: View {
                         }
                     }
                 }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(Array(presented.enumerated()), id: \.element.id) { idx, ev in
-                        let tilt = Double((idx % 3) - 1) * 3.5
-                        let peelX = stickerDragX[ev.id] ?? 0
-                        VStack(spacing: 3) {
-                            if ev.isPolaroid {
-                                let pRole = ev.targetRoleId.flatMap { rid in scenario.meta.roles.first(where: { $0.id == rid }) }
-                                ZStack(alignment: .bottom) {
-                                    Image(nsImage: PixelArtFactory.makePolaroidImage(
-                                        role: pRole,
-                                        stains: [],
-                                        roomName: ev.displayRoomName ?? "未知",
-                                        clockText: "抓拍",
-                                        suspiciousAct: ev.displayActLabel ?? ev.itemName
-                                    ))
-                                    .resizable()
-                                    .frame(width: 64, height: 74)
-                                    .cornerRadius(3)
-
-                                    // Real draggable sticker edge to rip open!
-                                    if ev.canRipSticker && ev.inspectionState == "none" && me?.status == .alive {
-                                        Text("✂️拉我撕开")
-                                            .font(.system(size: 8, weight: .black))
-                                            .padding(.horizontal, 4).padding(.vertical, 2)
-                                            .frame(width: 60)
-                                            .background(Color.yellow.opacity(0.92))
-                                            .foregroundColor(.black)
-                                            .cornerRadius(2)
-                                            .offset(x: peelX, y: -4 - abs(peelX) * 0.25)
-                                            .rotationEffect(.degrees(Double(peelX) * 0.45))
-                                            .gesture(
-                                                DragGesture()
-                                                    .onChanged { val in
-                                                        stickerDragX[ev.id] = val.translation.width
-                                                    }
-                                                    .onEnded { val in
-                                                        if abs(val.translation.width) >= 34 {
-                                                            SoundManager.shared.play(.tapeRip, volume: 0.9)
-                                                            session.send(.tearPolaroidSticker(presentedId: ev.id))
-                                                        }
-                                                        stickerDragX[ev.id] = 0
-                                                    }
-                                            )
-                                    }
-                                }
-                            } else {
-                                Text(ev.canTestBlood ? "🩸 \(ev.itemName)" : "📦 \(ev.itemName)")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundColor(ev.wasObjected ? .gray : .yellow)
-                                    .strikethrough(ev.wasObjected)
+                if !sharedRumors.isEmpty || (!unsharedRumors.isEmpty && me?.status == .alive) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(sharedRumors.suffix(2)) { r in
+                                Text("✈️ \(r.text)")
+                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Color.purple.opacity(0.75))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(4)
                             }
-
-                            if ev.inspectionState != "none" {
-                                Text(ev.inspectionState == "fakeBlood" ? "假血!" : (ev.inspectionState == "trueBlood" ? "真血!" : (ev.inspectionState == "forgedPhoto" ? "P图!" : "真片!")))
-                                    .font(.system(size: 9, weight: .black))
-                                    .foregroundColor((ev.inspectionState == "fakeBlood" || ev.inspectionState == "forgedPhoto") ? .pink : .green)
-                            }
-
-                            if !ev.wasObjected && me?.status == .alive {
-                                HStack(spacing: 3) {
-                                    if ev.presenterId != session.localPlayerId {
-                                        Button("⚡️反对") {
-                                            session.send(.objectEvidence(presentedId: ev.id, counterItemId: nil, slogan: "反对！"))
-                                        }
-                                        .font(.system(size: 8.5, weight: .bold))
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(.red)
+                            if me?.status == .alive {
+                                ForEach(unsharedRumors.prefix(2)) { r in
+                                    Button("✈️拍字条：\(r.roomHint ?? "线报")") {
+                                        session.send(.shareGhostRumor(rumorId: r.id))
                                     }
-                                    if ev.canTestBlood && ev.inspectionState == "none" {
-                                        Button("🧪验") {
-                                            session.send(.inspectEvidence(presentedId: ev.id))
-                                        }
-                                        .font(.system(size: 8.5, weight: .bold))
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(.teal)
-                                    }
-                                    if presented.count >= 2 {
-                                        let isSource = (linkingFromId == ev.id)
-                                        Button(isSource ? "取消" : (linkingFromId != nil ? "🔗连这里" : "🔗连线")) {
-                                            if let first = linkingFromId {
-                                                if first == ev.id {
-                                                    linkingFromId = nil
-                                                } else {
-                                                    session.send(.linkEvidencePair(presentedIdA: first, presentedIdB: ev.id))
-                                                    linkingFromId = nil
-                                                }
-                                            } else {
-                                                linkingFromId = ev.id
-                                            }
-                                        }
-                                        .font(.system(size: 8.5, weight: .bold))
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(isSource ? .gray : (linkingFromId != nil ? .cyan : .blue))
-                                    }
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .buttonStyle(.bordered)
+                                    .tint(.purple)
                                 }
                             }
                         }
-                        .padding(6)
-                        .background(ev.wasObjected ? Color.black.opacity(0.45) : Color.black.opacity(0.78))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(linkingFromId == ev.id ? .cyan : (ev.canTestBlood && ev.inspectionState == "none" ? .pink : .yellow.opacity(0.65)), lineWidth: linkingFromId == ev.id ? 2.5 : 1.5))
-                        .cornerRadius(6)
-                        .rotationEffect(.degrees(tilt))
                     }
                 }
-                .padding(.horizontal, 8)
-            }
+                ZStack {
+                    // Persistent Red/Cyan Yarn Strings connecting linked evidence cards!
+                    Canvas { ctx, _ in
+                        for link in links {
+                            guard let pA = cardCenters[link.presentedIdA],
+                                  let pB = cardCenters[link.presentedIdB] else { continue }
+                            var path = Path()
+                            path.move(to: pA)
+                            let mid = CGPoint(x: (pA.x + pB.x) * 0.5, y: min(pA.y, pB.y) - 18)
+                            path.addQuadCurve(to: pB, control: mid)
+                            ctx.stroke(
+                                path,
+                                with: .color(link.isContradiction ? .red : .cyan),
+                                style: StrokeStyle(lineWidth: 2.6, lineCap: .round, dash: link.isContradiction ? [] : [5, 3])
+                            )
+                            ctx.fill(Path(ellipseIn: CGRect(x: pA.x - 4, y: pA.y - 4, width: 8, height: 8)), with: .color(.yellow))
+                            ctx.fill(Path(ellipseIn: CGRect(x: pB.x - 4, y: pB.y - 4, width: 8, height: 8)), with: .color(.yellow))
+                        }
+                        if let fromId = linkingFromId, let start = cardCenters[fromId], let live = linkingDragPoint {
+                            var dragPath = Path()
+                            dragPath.move(to: start)
+                            dragPath.addLine(to: live)
+                            ctx.stroke(
+                                dragPath,
+                                with: .color(.yellow),
+                                style: StrokeStyle(lineWidth: 2.2, dash: [4, 4])
+                            )
+                        }
+                    }
+                    .allowsHitTesting(false)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 12) {
+                            ForEach(Array(presented.enumerated()), id: \.element.id) { idx, ev in
+                                let tilt = Double((idx % 3) - 1) * 3.5
+                                let peelX = stickerDragX[ev.id] ?? 0
+                                VStack(spacing: 3) {
+                                    if ev.isPolaroid {
+                                        let pRole = ev.targetRoleId.flatMap { rid in scenario.meta.roles.first(where: { $0.id == rid }) }
+                                        ZStack(alignment: .bottom) {
+                                            Image(nsImage: PixelArtFactory.makePolaroidImage(
+                                                role: pRole,
+                                                stains: [],
+                                                roomName: ev.displayRoomName ?? "未知",
+                                                clockText: "抓拍",
+                                                suspiciousAct: ev.displayActLabel ?? ev.itemName
+                                            ))
+                                            .resizable()
+                                            .frame(width: 64, height: 74)
+                                            .cornerRadius(3)
+
+                                            // Real draggable sticker edge to rip open!
+                                            if ev.canRipSticker && ev.inspectionState == "none" && me?.status == .alive {
+                                                Text("✂️拉我撕开")
+                                                    .font(.system(size: 8, weight: .black))
+                                                    .padding(.horizontal, 4).padding(.vertical, 2)
+                                                    .frame(width: 60)
+                                                    .background(Color.yellow.opacity(0.92))
+                                                    .foregroundColor(.black)
+                                                    .cornerRadius(2)
+                                                    .offset(x: peelX, y: -4 - abs(peelX) * 0.25)
+                                                    .rotationEffect(.degrees(Double(peelX) * 0.45))
+                                                    .gesture(
+                                                        DragGesture()
+                                                            .onChanged { val in
+                                                                stickerDragX[ev.id] = val.translation.width
+                                                            }
+                                                            .onEnded { val in
+                                                                if abs(val.translation.width) >= 34 {
+                                                                    SoundManager.shared.play(.tapeRip, volume: 0.9)
+                                                                    session.send(.tearPolaroidSticker(presentedId: ev.id))
+                                                                }
+                                                                stickerDragX[ev.id] = 0
+                                                            }
+                                                    )
+                                            }
+                                        }
+                                    } else {
+                                        Text(ev.canTestBlood ? "🩸 \(ev.itemName)" : "📦 \(ev.itemName)")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundColor(ev.wasObjected ? .gray : .yellow)
+                                            .strikethrough(ev.wasObjected)
+                                    }
+
+                                    if ev.inspectionState != "none" {
+                                        Text(ev.inspectionState == "fakeBlood" ? "假血!" : (ev.inspectionState == "trueBlood" ? "真血!" : (ev.inspectionState == "forgedPhoto" ? "P图!" : "真片!")))
+                                            .font(.system(size: 9, weight: .black))
+                                            .foregroundColor((ev.inspectionState == "fakeBlood" || ev.inspectionState == "forgedPhoto") ? .pink : .green)
+                                    }
+
+                                    if !ev.wasObjected && me?.status == .alive {
+                                        HStack(spacing: 3) {
+                                            if ev.presenterId != session.localPlayerId {
+                                                Button("⚡️反对") {
+                                                    session.send(.objectEvidence(presentedId: ev.id, counterItemId: nil, slogan: "反对！"))
+                                                }
+                                                .font(.system(size: 8.5, weight: .bold))
+                                                .buttonStyle(.borderedProminent)
+                                                .tint(.red)
+                                            }
+                                            if canForceInspect && ev.inspectionState == "none" && (ev.canTestBlood || ev.canRipSticker) {
+                                                Button("👑强验") {
+                                                    session.send(.forceInspectEvidence(presentedId: ev.id))
+                                                }
+                                                .font(.system(size: 8.5, weight: .bold))
+                                                .buttonStyle(.borderedProminent)
+                                                .tint(.yellow)
+                                            } else if ev.canTestBlood && ev.inspectionState == "none" {
+                                                Button("🧪验") {
+                                                    session.send(.inspectEvidence(presentedId: ev.id))
+                                                }
+                                                .font(.system(size: 8.5, weight: .bold))
+                                                .buttonStyle(.borderedProminent)
+                                                .tint(.teal)
+                                            }
+                                            if presented.count >= 2 {
+                                                let isSource = (linkingFromId == ev.id)
+                                                Button(isSource ? "取消" : (linkingFromId != nil ? "🔗连这里" : "🔗连线")) {
+                                                    if let first = linkingFromId {
+                                                        if first == ev.id {
+                                                            linkingFromId = nil
+                                                            linkingDragPoint = nil
+                                                        } else {
+                                                            session.send(.linkEvidencePair(presentedIdA: first, presentedIdB: ev.id))
+                                                            linkingFromId = nil
+                                                            linkingDragPoint = nil
+                                                        }
+                                                    } else {
+                                                        linkingFromId = ev.id
+                                                    }
+                                                }
+                                                .font(.system(size: 8.5, weight: .bold))
+                                                .buttonStyle(.borderedProminent)
+                                                .tint(isSource ? .gray : (linkingFromId != nil ? .cyan : .blue))
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(6)
+                                .background(ev.wasObjected ? Color.black.opacity(0.45) : Color.black.opacity(0.78))
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(linkingFromId == ev.id ? .cyan : (ev.canTestBlood && ev.inspectionState == "none" ? .pink : .yellow.opacity(0.65)), lineWidth: linkingFromId == ev.id ? 2.5 : 1.5))
+                                .cornerRadius(6)
+                                .rotationEffect(.degrees(tilt))
+                                .background(
+                                    GeometryReader { cardGeo in
+                                        Color.clear.preference(
+                                            key: EvidenceCardCenterKey.self,
+                                            value: [ev.id: CGPoint(x: cardGeo.frame(in: .named("evidenceMatSpace")).midX, y: cardGeo.frame(in: .named("evidenceMatSpace")).midY)]
+                                        )
+                                    }
+                                )
+                                .gesture(
+                                    DragGesture(minimumDistance: 12, coordinateSpace: .named("evidenceMatSpace"))
+                                        .onChanged { val in
+                                            guard presented.count >= 2, me?.status == .alive else { return }
+                                            linkingFromId = ev.id
+                                            linkingDragPoint = val.location
+                                        }
+                                        .onEnded { val in
+                                            if let targetId = nearestEvidenceCardId(to: val.location, excluding: ev.id) {
+                                                session.send(.linkEvidencePair(presentedIdA: ev.id, presentedIdB: targetId))
+                                            }
+                                            linkingFromId = nil
+                                            linkingDragPoint = nil
+                                        }
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                    }
+                }
+                .coordinateSpace(name: "evidenceMatSpace")
+                .onPreferenceChange(EvidenceCardCenterKey.self) { centers in
+                    cardCenters = centers
+                }
             }
         }
+    }
+
+    private func nearestEvidenceCardId(to point: CGPoint, excluding excludedId: String) -> String? {
+        var bestId: String? = nil
+        var bestDist: CGFloat = 76
+        for (id, center) in cardCenters where id != excludedId {
+            let d = hypot(center.x - point.x, center.y - point.y)
+            if d < bestDist {
+                bestDist = d
+                bestId = id
+            }
+        }
+        return bestId
     }
 
     @ViewBuilder

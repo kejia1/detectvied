@@ -58,6 +58,7 @@ public actor MatchEngine {
     private var nextRippleID: Int = 1
     private var worldFacts: [WorldFact] = []
     private var nextFactID: Int = 1
+    private var ghostRumors: [GhostRumorNote] = []
     private var feedMessages: [String] = []
     private let ghostNoteTemplates: [String] = [
         "小心刚跟你擦肩的人，他袖口不干净。",
@@ -374,6 +375,18 @@ public actor MatchEngine {
 
         case .linkEvidencePair(let presentedIdA, let presentedIdB):
             return handleLinkEvidencePair(playerId: playerId, presentedIdA: presentedIdA, presentedIdB: presentedIdB)
+
+        case .forceInspectEvidence(let presentedId):
+            return handleForceInspectEvidence(playerId: playerId, presentedId: presentedId)
+
+        case .tossDistraction(let worldX, let worldY):
+            return handleTossDistraction(playerId: playerId, worldX: worldX, worldY: worldY)
+
+        case .ghostSendFactPlane(let factId, let useTruth, let chosenRoomName, let angle, let power):
+            return handleGhostSendFactPlane(playerId: playerId, factId: factId, useTruth: useTruth, chosenRoomName: chosenRoomName, angle: angle, power: power)
+
+        case .shareGhostRumor(let rumorId):
+            return handleShareGhostRumor(playerId: playerId, rumorId: rumorId)
         }
     }
 
@@ -393,7 +406,7 @@ public actor MatchEngine {
             var remainingDecals: [DecalRecord] = []
             remainingDecals.reserveCapacity(decals.count)
             for var d in decals {
-                let rate = SensorySystem.decalDecayPerSecond(kind: d.kind, isFakeFootprint: d.isFakeFootprint)
+                let rate = SensorySystem.decalDecayPerSecond(kind: d.kind, isFakeFootprint: d.isFakeFootprint) * nightModifier.decalDecayMultiplier
                 d.opacity -= rate * dt
                 if d.opacity > 0.10 {
                     remainingDecals.append(d)
@@ -665,6 +678,16 @@ public actor MatchEngine {
             remTime = phaseTimer
         }
 
+        let eavesdropping = (phase == .freeRoam && viewer?.status == .alive)
+            ? SensorySystem.isNearLockedDoor(pos: origin, doorDefs: scenario.map.doors, doorStates: doors)
+            : false
+        let distractionCD = viewer.map { max(0.0, 12.0 - (matchTime - $0.lastDistractionTime)) } ?? 0.0
+        let ghostOffer: GhostFactOffer? = {
+            guard phase == .freeRoam, let v = viewer, (v.status == .dead || v.status == .jailed) else { return nil }
+            return buildGhostFactOffer()
+        }()
+        let myRumors: [GhostRumorNote] = ghostRumors.filter { $0.recipientId == recipientId }
+
         return GameSnapshot(
             seq: seq,
             scenarioId: scenario.id,
@@ -703,9 +726,15 @@ public actor MatchEngine {
                 listenerPos: origin,
                 isOmniListener: isOmniView,
                 doorDefs: scenario.map.doors,
-                doorStates: doors
+                doorStates: doors,
+                radiusMultiplier: nightModifier.soundRadiusMultiplier,
+                isEavesdropping: eavesdropping
             ),
             factCount: worldFacts.count,
+            isEavesdropping: eavesdropping,
+            distractionCooldownRemaining: distractionCD,
+            ghostFactOffer: ghostOffer,
+            ghostRumors: myRumors,
             replay: phase == .replaySummary ? lastReplay : nil,
             feedMessages: Array(feedMessages.suffix(8))
         )
@@ -826,6 +855,7 @@ public actor MatchEngine {
             p.lastGhostDoorTime = -999
             p.lastGhostPlaneTime = -999
             p.lastGhostScareTime = -999
+            p.lastDistractionTime = -999
             p.credibility = FactEngine.maxCredibility
             p.score = 0
             p.stats = PlayerStats()
@@ -835,6 +865,7 @@ public actor MatchEngine {
         soundRipples = []
         worldFacts = []
         nextFactID = 1
+        ghostRumors = []
         pushFeed("已返回大厅，等待下一局开始。")
         return CommandOutcome(accepted: true)
     }
@@ -937,6 +968,27 @@ public actor MatchEngine {
                     trueOwnerId: players[pid]?.roleId,
                     lastTouchedBy: pid,
                     colorHex: "#D0D7DE"
+                )
+            }
+        }
+
+        // Modifier: Fake Blood Party — spawn extra fake blood packs across arbitrary map rooms!
+        if nightModifier.extraFakeBloodPacks > 0 {
+            let spawnRooms = scenario.map.rooms.filter { !$0.isBasement }.shuffled()
+            for idx in 0..<min(nightModifier.extraFakeBloodPacks, spawnRooms.count) {
+                let r = spawnRooms[idx]
+                let rect = r.worldRect(tileSize: scenario.map.tileSize)
+                let packId = "modifier_fakeblood_\(idx)"
+                items[packId] = EvidenceItem(
+                    id: packId,
+                    name: "戏精假血包",
+                    description: "「戏精狂欢」词条额外投放：可往任意物品涂抹假血！",
+                    kind: "prop",
+                    location: .floor(x: (rect.minX + rect.maxX) * 0.5 + Double(idx * 18 - 9), y: (rect.minY + rect.maxY) * 0.5),
+                    tags: ["fakeBlood"],
+                    trueOwnerId: nil,
+                    lastTouchedBy: nil,
+                    colorHex: "#FF5C8D"
                 )
             }
         }
@@ -2389,6 +2441,9 @@ public actor MatchEngine {
         guard detective.isDetective, !rt.detectiveSearchUsed, playerId != targetId, detective.status == .alive else {
             return CommandOutcome(accepted: false, message: "无搜身权或本轮已使用")
         }
+        guard detective.credibility > 0 else {
+            return CommandOutcome(accepted: false, message: "📣 信用破产！处于「狼来了」状态无法发起搜身豪赌，先拼出铁证洗白吧！")
+        }
         rt.detectiveSearchUsed = true
 
         let targetItems = items.values.filter { $0.location == .player(playerId: targetId) }
@@ -2506,7 +2561,17 @@ public actor MatchEngine {
         let topTarget: String?
         if let first = sorted.first, first.key != "skip" {
             if sorted.count >= 2 && sorted[1].value == first.value {
-                topTarget = nil // tie
+                let tiedIds = sorted.filter { $0.value == first.value && $0.key != "skip" }.map(\.key)
+                let zeroCredIds = tiedIds.filter { (players[$0]?.credibility ?? FactEngine.maxCredibility) == 0 }
+                let trustedIds = tiedIds.filter { (players[$0]?.credibility ?? FactEngine.maxCredibility) > 0 }
+                if zeroCredIds.count == 1 && !trustedIds.isEmpty, let unluckyId = zeroCredIds.first {
+                    topTarget = unluckyId
+                    if let name = players[unluckyId]?.displayName {
+                        pushFeed("📣 信用破产！\(name) 在平票中被直接判定劣势出局！")
+                    }
+                } else {
+                    topTarget = nil // tie
+                }
             } else {
                 topTarget = first.key
             }
@@ -2973,6 +3038,18 @@ public actor MatchEngine {
                     message: "✈️ [幽灵纸飞机] \(plane.message)",
                     timestamp: matchTime
                 ))
+                ghostRumors.append(GhostRumorNote(
+                    id: UUID().uuidString,
+                    recipientId: hit.id,
+                    senderLabel: plane.senderName,
+                    text: plane.message,
+                    isTampered: plane.isTampered,
+                    roomHint: plane.roomHint,
+                    receivedAt: matchTime
+                ))
+                if ghostRumors.count > 24 {
+                    ghostRumors.removeFirst(ghostRumors.count - 24)
+                }
                 if var sender = players[plane.senderId] {
                     sender.stats.ghostPrankPoints += 15
                     players[plane.senderId] = sender
@@ -3079,6 +3156,16 @@ public actor MatchEngine {
         }
 
         rt.linkedPairIds.insert(pairKey)
+        rt.evidenceLinks.append(RoundtableEvidenceLink(
+            id: conflict.id,
+            presentedIdA: presentedIdA,
+            presentedIdB: presentedIdB,
+            kind: conflict.kind,
+            title: conflict.title,
+            detail: conflict.detail,
+            isContradiction: conflict.isContradiction,
+            creatorId: playerId
+        ))
         if !rt.detectedConflicts.contains(where: { $0.id == conflict.id }) {
             rt.detectedConflicts.insert(conflict, at: 0)
         }
@@ -3087,13 +3174,225 @@ public actor MatchEngine {
         for pid in conflict.implicatedPlayerIds {
             rt.suspicionScores[pid, default: 0] = min(100, rt.suspicionScores[pid, default: 0] + boost)
         }
+        let wasZeroCred = (actor.credibility == 0)
         restoreCredibility(for: playerId)
+        if var updatedActor = players[playerId] {
+            updatedActor.stats.linksCreatedCount += 1
+            if wasZeroCred {
+                updatedActor.stats.redemptionsCount += 1
+                updatedActor.score += 35
+                updatedActor.stains.remove(.clownNose)
+                rt.redemptionBanner = "✨ 绝地洗白！\(updatedActor.displayName) 在信用破产时用铁证逆转口碑！（+35分）"
+                rt.redemptionSeq += 1
+            }
+            players[playerId] = updatedActor
+        }
         rt.lastLinkBanner = "\(conflict.title) \(conflict.detail)"
         rt.lastLinkSeq += 1
         roundtable = rt
-        announce("\(conflict.title) \(actor.displayName) 拼出关键链条：\(conflict.detail)")
+        announce(wasZeroCred ? (rt.redemptionBanner ?? conflict.title) : "\(conflict.title) \(actor.displayName) 拼出关键链条：\(conflict.detail)")
         recordHighlight(kind: "present", actor: actor.displayName, target: conflict.implicatedPlayerIds.first.flatMap { players[$0]?.displayName }, item: conflict.title, x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
         return CommandOutcome(accepted: true, message: conflict.title)
+    }
+
+    private func handleForceInspectEvidence(playerId: String, presentedId: String) -> CommandOutcome {
+        guard phase == .roundtable, let rt = roundtable, let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false, message: "只能在圆桌行使强验权")
+        }
+        guard actor.credibility >= FactEngine.maxCredibility else {
+            return CommandOutcome(accepted: false, message: "需要满星（3★）金字招牌才能强制验真")
+        }
+        guard !rt.forceInspectUsed else {
+            return CommandOutcome(accepted: false, message: "本轮金字招牌强验权已使用")
+        }
+        guard let ev = rt.presented.first(where: { $0.id == presentedId }) else {
+            return CommandOutcome(accepted: false, message: "找不到目标证物")
+        }
+        let outcome: CommandOutcome
+        if ev.canTestBlood && ev.inspectionState == "none" {
+            outcome = handleInspectEvidence(playerId: playerId, presentedId: presentedId)
+        } else if ev.canRipSticker && ev.inspectionState == "none" {
+            outcome = handleTearPolaroidSticker(playerId: playerId, presentedId: presentedId)
+        } else {
+            return CommandOutcome(accepted: false, message: "这件证物已经验明真伪或无需检验")
+        }
+        if outcome.accepted, var updatedRT = roundtable {
+            updatedRT.forceInspectUsed = true
+            roundtable = updatedRT
+            announce("👑 金字招牌！\(actor.displayName) 凭满星信用强制当庭验真【\(ev.itemName)】！")
+        }
+        return outcome
+    }
+
+    private func handleTossDistraction(playerId: String, worldX: Double, worldY: Double) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false, message: "当前无法掷石引开")
+        }
+        guard matchTime - p.lastDistractionTime >= 12.0 else {
+            return CommandOutcome(accepted: false, message: "掷石引开冷却中")
+        }
+        let dx = worldX - p.x
+        let dy = worldY - p.y
+        let dist = hypot(dx, dy)
+        let maxThrow = 220.0
+        let tx: Double
+        let ty: Double
+        if dist < 12.0 {
+            tx = clamp(p.x + cos(p.facingAngle) * 140.0, min: 40, max: scenario.map.worldWidth - 40)
+            ty = clamp(p.y + sin(p.facingAngle) * 140.0, min: 40, max: scenario.map.worldHeight - 40)
+        } else if dist > maxThrow {
+            let ratio = maxThrow / dist
+            tx = clamp(p.x + dx * ratio, min: 40, max: scenario.map.worldWidth - 40)
+            ty = clamp(p.y + dy * ratio, min: 40, max: scenario.map.worldHeight - 40)
+        } else {
+            tx = clamp(worldX, min: 40, max: scenario.map.worldWidth - 40)
+            ty = clamp(worldY, min: 40, max: scenario.map.worldHeight - 40)
+        }
+        p.lastDistractionTime = matchTime
+        p.stats.distractionsTossed += 1
+        p.stats.actionsCount += 1
+        players[playerId] = p
+        emitSoundRipple(x: tx, y: ty, label: "哐当!", radius: 220, colorHex: "#80DEEA", duration: 2.0)
+        recordFact(subject: p, verb: .dropped, itemId: "distraction_pebble", itemName: "小杂物", roomId: findRoom(at: Point2D(x: tx, y: ty))?.id ?? p.roomId, isPublic: false)
+        return CommandOutcome(accepted: true, message: "🪨 已朝远处掷出小杂物，制造了一声「哐当！」")
+    }
+
+    private func buildGhostFactOffer() -> GhostFactOffer? {
+        let interestingVerbs: Set<FactVerb> = [.tamperedTime, .triggeredPower, .bloodTested, .stickerRipped, .killed, .accused, .snappedPhoto, .dropped]
+        guard let fact = worldFacts.reversed().first(where: { interestingVerbs.contains($0.verb) }) ?? worldFacts.last else {
+            return nil
+        }
+        let verbLabel: String
+        switch fact.verb {
+        case .tamperedTime: verbLabel = "动过时间机关"
+        case .triggeredPower: verbLabel = "拉过电闸"
+        case .bloodTested: verbLabel = "验出假血"
+        case .stickerRipped: verbLabel = "撕开伪造贴纸"
+        case .killed: verbLabel = "下了黑手"
+        case .accused: verbLabel = "亮出证物指控他人"
+        case .snappedPhoto: verbLabel = "留下可疑抓拍"
+        case .dropped: verbLabel = "弄出异常动静"
+        default: verbLabel = "留下可疑痕迹"
+        }
+        let fakes = scenario.map.rooms.map(\.name).filter { $0 != fact.roomName }.prefix(4)
+        return GhostFactOffer(
+            factId: fact.id,
+            subjectName: fact.subjectName,
+            verbLabel: verbLabel,
+            trueRoomName: fact.roomName,
+            fakeRoomOptions: Array(fakes)
+        )
+    }
+
+    private func handleGhostSendFactPlane(
+        playerId: String,
+        factId: String,
+        useTruth: Bool,
+        chosenRoomName: String,
+        angle: Double,
+        power: Double
+    ) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], (p.status == .dead || p.status == .jailed) else {
+            return CommandOutcome(accepted: false)
+        }
+        guard matchTime - p.lastGhostPlaneTime >= 10.0 else {
+            return CommandOutcome(accepted: false, message: "折纸飞机冷却中")
+        }
+        guard let offer = buildGhostFactOffer() else {
+            return handleGhostThrowPaperPlane(playerId: playerId, angle: angle, power: power, templateIndex: 0)
+        }
+        let pickedRoom = useTruth ? offer.trueRoomName : (chosenRoomName.isEmpty ? (offer.fakeRoomOptions.first ?? offer.trueRoomName) : chosenRoomName)
+        let isTampered = (!useTruth && pickedRoom != offer.trueRoomName)
+        let message = "线报：刚才有人在「\(pickedRoom)」\(offer.verbLabel)！"
+        let clampedPower = clamp(power, min: 0.25, max: 1.0)
+        let speed = 230.0 + clampedPower * 250.0
+        let plane = PaperPlaneEntity(
+            id: UUID().uuidString,
+            senderId: playerId,
+            senderName: isTampered ? "谜语鬼影" : "知情鬼影",
+            x: p.x,
+            y: p.y,
+            vx: cos(angle) * speed,
+            vy: sin(angle) * speed,
+            message: message,
+            isTampered: isTampered,
+            roomHint: pickedRoom,
+            createdAt: matchTime,
+            expiresAt: matchTime + 4.8
+        )
+        paperPlanes.append(plane)
+        p.lastGhostPlaneTime = matchTime
+        p.stats.ghostPrankPoints += isTampered ? 20 : 12
+        players[playerId] = p
+        emitSoundRipple(x: p.x, y: p.y, label: "嗖!", radius: 120, colorHex: "#CE93D8", duration: 1.1)
+        return CommandOutcome(accepted: true, message: isTampered ? "😈 已把改过房间的半真半假纸飞机射出！" : "👻 已射出真实线报纸飞机！")
+    }
+
+    private func handleShareGhostRumor(playerId: String, rumorId: String) -> CommandOutcome {
+        guard phase == .roundtable, var rt = roundtable, let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false, message: "只能在圆桌摊开幽灵字条")
+        }
+        guard let rumor = ghostRumors.first(where: { $0.id == rumorId && $0.recipientId == playerId }) else {
+            return CommandOutcome(accepted: false, message: "找不到这张字条")
+        }
+        guard !rt.sharedRumors.contains(where: { $0.id == rumorId }) else {
+            return CommandOutcome(accepted: false, message: "这张字条已经摊在桌上了")
+        }
+        rt.sharedRumors.append(rumor)
+        roundtable = rt
+        announce("✈️ \(actor.displayName) 把收到的幽灵字条拍上圆桌：「\(rumor.text)」")
+        return CommandOutcome(accepted: true, message: "已摊开幽灵字条")
+    }
+
+    private func buildTruthChain() -> [TruthChainStep] {
+        var steps: [TruthChainStep] = []
+        let fmt: (Double) -> String = { sec in
+            let s = max(0, Int(sec.rounded()))
+            return String(format: "%d:%02d", s / 60, s % 60)
+        }
+        let noteworthy = worldFacts.filter {
+            $0.verb == .tamperedTime || $0.verb == .triggeredPower || $0.verb == .bloodTested ||
+            $0.verb == .stickerRipped || $0.verb == .killed || $0.verb == .accused || $0.verb == .snappedPhoto
+        }
+        for f in noteworthy.prefix(8) {
+            let emoji: String
+            let text: String
+            switch f.verb {
+            case .tamperedTime:
+                emoji = "⏱"
+                text = "\(f.subjectName) 在「\(f.roomName)」篡改了时间"
+            case .triggeredPower:
+                emoji = "⚡️"
+                text = "\(f.subjectName) 在「\(f.roomName)」拉动了电闸"
+            case .bloodTested:
+                emoji = "🧪"
+                text = "圆桌验出「\(f.itemName ?? "证物")」竟是假血！"
+            case .stickerRipped:
+                emoji = "✂️"
+                text = "圆桌撕破了「\(f.itemName ?? "拍立得")」伪造贴纸！"
+            case .killed:
+                emoji = "🔪"
+                text = "\(f.subjectName) 在「\(f.roomName)」下手灭口"
+            case .snappedPhoto:
+                emoji = "📸"
+                text = "拍到 \(f.subjectName) 在「\(f.roomName)」留下异常抓拍"
+            case .accused:
+                emoji = "💥"
+                text = "圆桌有人亮出「\(f.itemName ?? "证物")」指控 \(f.subjectName)"
+            default:
+                emoji = "📌"
+                text = "\(f.subjectName) 在「\(f.roomName)」留下关键痕迹"
+            }
+            steps.append(TruthChainStep(
+                id: f.id,
+                t: f.realClockSec,
+                timeText: fmt(f.realClockSec),
+                emoji: emoji,
+                summary: text,
+                isContradiction: f.isForged || f.verb == .bloodTested || f.verb == .stickerRipped
+            ))
+        }
+        return steps
     }
 
     // MARK: - Diegetic Direct-Manipulation Handlers
@@ -3502,6 +3801,7 @@ public actor MatchEngine {
             )
         }
         let titles = computeTitles()
+        let truthChain = buildTruthChain()
 
         lastReplay = ReplayLog(
             matchId: currentMatchId,
@@ -3517,7 +3817,8 @@ public actor MatchEngine {
             policeCharges: policeCharges,
             frames: replayFrames,
             highlights: replayHighlights,
-            betrayalCount: betrayalCount
+            betrayalCount: betrayalCount,
+            truthChain: truthChain
         )
         roundtable = nil
         phase = .replaySummary
@@ -3732,6 +4033,37 @@ public actor MatchEngine {
                     roleName: roleName,
                     title: rule.title,
                     description: rule.description
+                ))
+            }
+        }
+        // Universal core-system titles (work across every map without scenario config)
+        let extraRules: [(id: String, title: String, desc: String, pick: () -> String?)] = [
+            ("core_redemption", "绝地洗白王", "信用破产后亲自拉出红线铁证逆转口碑！", {
+                self.playerOrder.first { (self.players[$0]?.stats.redemptionsCount ?? 0) > 0 }
+            }),
+            ("core_linker", "铁面拆台王", "在圆桌亲手连出最多红线冲突与闭环！", {
+                self.playerOrder.filter { (self.players[$0]?.stats.linksCreatedCount ?? 0) > 0 }
+                    .max { (self.players[$0]?.stats.linksCreatedCount ?? 0) < (self.players[$1]?.stats.linksCreatedCount ?? 0) }
+            }),
+            ("core_bankrupt", "狼来了", "信用星级跌到谷底，说话连鬼都不信了！", {
+                self.playerOrder.first { (self.players[$0]?.credibility ?? FactEngine.maxCredibility) == 0 }
+            }),
+            ("core_trickster", "调虎离山王", "四处掷石制造假声波，把全场耍得团团转！", {
+                self.playerOrder.filter { (self.players[$0]?.stats.distractionsTossed ?? 0) >= 2 }
+                    .max { (self.players[$0]?.stats.distractionsTossed ?? 0) < (self.players[$1]?.stats.distractionsTossed ?? 0) }
+            })
+        ]
+        for rule in extraRules {
+            if let wid = rule.pick(), !usedPlayers.contains(wid), let p = players[wid] {
+                usedPlayers.insert(wid)
+                let roleName = scenario.meta.roles.first(where: { $0.id == p.roleId })?.name ?? p.roleId
+                awards.append(TitleAward(
+                    id: rule.id,
+                    playerId: wid,
+                    playerName: p.displayName,
+                    roleName: roleName,
+                    title: rule.title,
+                    description: rule.desc
                 ))
             }
         }

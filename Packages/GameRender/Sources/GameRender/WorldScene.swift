@@ -74,6 +74,7 @@ public final class WorldScene: SKScene {
     public var onProposePact: (() -> Void)?
     public var onFakeShoeCover: (() -> Void)?
     public var onGhostBoo: (() -> Void)?
+    public var onTossDistraction: ((Double, Double) -> Void)?
     public var onViewfinderChanged: ((Bool) -> Void)?
 
     // Direct mouse interaction state
@@ -974,12 +975,21 @@ public final class WorldScene: SKScene {
         }
         for d in decals where !renderedDecalIDs.contains(d.id) {
             renderedDecalIDs.insert(d.id)
+            let freshness = SensorySystem.decalFreshness(opacity: d.opacity)
             let node: SKNode
             switch d.kind {
             case "bloodPool", "fakeBlood":
                 let n = SKShapeNode(ellipseOf: CGSize(width: 22, height: 14))
-                n.fillColor = PixelArtFactory.color(hex: d.colorHex, alpha: CGFloat(d.opacity))
-                n.strokeColor = .clear
+                n.fillColor = PixelArtFactory.color(hex: freshness == .dry ? "#7A6A6A" : d.colorHex, alpha: CGFloat(d.opacity))
+                n.strokeColor = freshness == .wet ? PixelArtFactory.color(hex: "#FFFFFF", alpha: 0.35) : .clear
+                n.lineWidth = freshness == .wet ? 1.0 : 0.0
+                if freshness == .wet {
+                    let gloss = SKShapeNode(ellipseOf: CGSize(width: 6, height: 3))
+                    gloss.fillColor = PixelArtFactory.color(hex: "#FFE0E6", alpha: 0.55)
+                    gloss.strokeColor = .clear
+                    gloss.position = CGPoint(x: -4, y: 3)
+                    n.addChild(gloss)
+                }
                 node = n
             case "powder":
                 let n = SKShapeNode(circleOfRadius: 8)
@@ -987,7 +997,7 @@ public final class WorldScene: SKScene {
                 n.strokeColor = .clear
                 node = n
             default:
-                // Footprint shape depends on shoeType!
+                // Footprint shape depends on shoeType; freshness shifts wet->drying->dry!
                 let sz: CGSize
                 switch d.shoeType {
                 case .boot: sz = CGSize(width: 6, height: 8)
@@ -995,7 +1005,15 @@ public final class WorldScene: SKScene {
                 case .slipper: sz = CGSize(width: 5, height: 6)
                 case .none: sz = CGSize(width: 5, height: 5)
                 }
-                let n = SKSpriteNode(color: PixelArtFactory.color(hex: d.colorHex, alpha: CGFloat(d.opacity)), size: sz)
+                let printHex = (freshness == .dry) ? "#B0A8A2" : d.colorHex
+                let n = SKSpriteNode(color: PixelArtFactory.color(hex: printHex, alpha: CGFloat(d.opacity)), size: sz)
+                if freshness == .wet && !d.isFakeFootprint {
+                    let wetDot = SKShapeNode(circleOfRadius: 1.3)
+                    wetDot.fillColor = PixelArtFactory.color(hex: "#FFFFFF", alpha: 0.45)
+                    wetDot.strokeColor = .clear
+                    wetDot.position = CGPoint(x: -1, y: 1)
+                    n.addChild(wetDot)
+                }
                 if d.isFakeFootprint {
                     let ring = SKShapeNode(rectOf: CGSize(width: sz.width + 3, height: sz.height + 3), cornerRadius: 1.5)
                     ring.strokeColor = PixelArtFactory.color(hex: "#FF5C8D", alpha: 0.8)
@@ -1245,7 +1263,7 @@ public final class WorldScene: SKScene {
 
     // MARK: - Keyboard Handling (Local Event Monitor + ↑↓←→ / WASD — immune to SwiftUI focus loss!)
 
-    private static let gameKeyCodes: Set<UInt16> = [123, 124, 125, 126, 0, 1, 2, 13, 3, 14, 49, 37, 12, 5, 40, 15, 46, 53, 8, 18, 19, 20, 35, 9, 11]
+    private static let gameKeyCodes: Set<UInt16> = [123, 124, 125, 126, 0, 1, 2, 13, 3, 14, 49, 37, 12, 5, 40, 15, 46, 53, 8, 18, 19, 20, 35, 9, 11, 17]
 
     private func spawnTaskSparks(at point: CGPoint) {
         for _ in 0..<5 {
@@ -1284,6 +1302,7 @@ public final class WorldScene: SKScene {
         case 53: return "Esc"
         case 9: return "V"
         case 11: return "B"
+        case 17: return "T"
         default: return "\(code)"
         }
     }
@@ -1340,6 +1359,8 @@ public final class WorldScene: SKScene {
             onFakeShoeCover?()
         case 11: // B: ghost behind-the-back boo scare
             onGhostBoo?()
+        case 17: // T: toss distraction pebble toward mouse cursor to emit fake sound ripple
+            onTossDistraction?(Double(lastMouseWorld.x), Double(lastMouseWorld.y))
         case 53: // Esc: cancel viewfinder or channeling task
             if isViewfinderActive {
                 isViewfinderActive = false

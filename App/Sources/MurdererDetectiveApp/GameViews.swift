@@ -51,6 +51,7 @@ struct SpriteKitWorldView: NSViewRepresentable {
     let onProposePact: () -> Void
     let onFakeShoeCover: () -> Void
     let onGhostBoo: () -> Void
+    let onTossDistraction: (Double, Double) -> Void
 
     func makeNSView(context: Context) -> FocusableSKView {
         let view = FocusableSKView()
@@ -93,6 +94,7 @@ struct SpriteKitWorldView: NSViewRepresentable {
         scene.onProposePact = onProposePact
         scene.onFakeShoeCover = onFakeShoeCover
         scene.onGhostBoo = onGhostBoo
+        scene.onTossDistraction = onTossDistraction
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -310,6 +312,7 @@ struct GameContainerView: View {
     @State private var tamperPolaroidCard: LeverageCard?
     @State private var sceneHolder = WorldSceneHolder()
     @State private var selectedGhostNoteIndex: Int = 0
+    @State private var ghostSelectedRoom: String = ""
     @State private var showTaskMiniGame: Bool = false
     @State private var expandTaskCard: Bool = false
     @State private var isViewfinderOn: Bool = false
@@ -373,6 +376,27 @@ struct GameContainerView: View {
                     Text(snapshot.isLightningFlash ? "⚡️ 闪电!" : "🌑 停电中")
                         .font(.system(.callout, design: .monospaced).bold())
                         .foregroundColor(.cyan)
+                }
+
+                if snapshot.isEavesdropping {
+                    Text("👂 贴门偷听")
+                        .font(.system(.caption2, design: .monospaced).bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.teal.opacity(0.32))
+                        .foregroundColor(.cyan)
+                        .cornerRadius(5)
+                }
+
+                if let me, me.status == .alive, snapshot.phase == .freeRoam {
+                    let cd = Int(ceil(snapshot.distractionCooldownRemaining))
+                    Text(cd > 0 ? "🪨 \(cd)s" : "🪨 [T]掷石")
+                        .font(.system(.caption2, design: .monospaced).bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(cd > 0 ? Color.gray.opacity(0.24) : Color.cyan.opacity(0.22))
+                        .foregroundColor(cd > 0 ? .gray : .cyan)
+                        .cornerRadius(5)
                 }
 
                 Spacer()
@@ -470,7 +494,8 @@ struct GameContainerView: View {
                         onConfrontForgive: performConfrontForgive,
                         onProposePact: performProposePact,
                         onFakeShoeCover: performFakeShoeCover,
-                        onGhostBoo: { session.send(.ghostBooNearest) }
+                        onGhostBoo: { session.send(.ghostBooNearest) },
+                        onTossDistraction: { wx, wy in session.send(.tossDistraction(worldX: wx, worldY: wy)) }
                     )
 
                     // Top-Left: Compact Role & Collapsible Secret-Task Chip
@@ -626,26 +651,56 @@ struct GameContainerView: View {
                         )
                     }
 
-                    // Bottom-Right (Dead/Jailed): Slim Ghost Mischief Pill (Aiming Happens on Map!)
+                    // Bottom-Right (Dead/Jailed): Ghost Mischief Pill + Half-Truth Fact Plane Sender
                     if let me, me.status != .alive {
                         VStack {
                             Spacer()
                             HStack {
                                 Spacer()
-                                GhostToyHUDView(
-                                    me: me,
-                                    carriedItems: myItems,
-                                    selectedNoteIndex: $selectedGhostNoteIndex,
-                                    onBoo: {
-                                        session.send(.ghostBooNearest)
-                                    },
-                                    onPlaceBet: { kind in
-                                        session.send(.placeGhostBet(kind: kind))
-                                    },
-                                    onVentPass: { itemId in
-                                        session.send(.jailVentPass(itemId: itemId))
+                                VStack(alignment: .trailing, spacing: 6) {
+                                    if let offer = snapshot.ghostFactOffer {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text("✈️ 半句真话纸条：有人在「\(offer.trueRoomName)」\(offer.verbLabel)")
+                                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                                .foregroundColor(.yellow)
+                                            HStack(spacing: 4) {
+                                                Button("发真话") {
+                                                    session.send(.ghostSendFactPlane(factId: offer.factId, useTruth: true, chosenRoomName: offer.trueRoomName, angle: Double.random(in: -Double.pi...Double.pi), power: 0.72))
+                                                }
+                                                .font(.system(size: 9, weight: .bold))
+                                                .buttonStyle(.borderedProminent)
+                                                .tint(.green)
+                                                ForEach(offer.fakeRoomOptions.prefix(2), id: \.self) { fakeRoom in
+                                                    Button("改「\(fakeRoom)」") {
+                                                        ghostSelectedRoom = fakeRoom
+                                                        session.send(.ghostSendFactPlane(factId: offer.factId, useTruth: false, chosenRoomName: fakeRoom, angle: Double.random(in: -Double.pi...Double.pi), power: 0.76))
+                                                    }
+                                                    .font(.system(size: 9, weight: .bold))
+                                                    .buttonStyle(.borderedProminent)
+                                                    .tint(.purple)
+                                                }
+                                            }
+                                        }
+                                        .padding(7)
+                                        .background(Color.black.opacity(0.84))
+                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.purple.opacity(0.8), lineWidth: 1.2))
+                                        .cornerRadius(8)
                                     }
-                                )
+                                    GhostToyHUDView(
+                                        me: me,
+                                        carriedItems: myItems,
+                                        selectedNoteIndex: $selectedGhostNoteIndex,
+                                        onBoo: {
+                                            session.send(.ghostBooNearest)
+                                        },
+                                        onPlaceBet: { kind in
+                                            session.send(.placeGhostBet(kind: kind))
+                                        },
+                                        onVentPass: { itemId in
+                                            session.send(.jailVentPass(itemId: itemId))
+                                        }
+                                    )
+                                }
                                 .padding(14)
                             }
                         }
@@ -801,6 +856,15 @@ struct GameContainerView: View {
                                     .font(.system(size: 8.5, weight: .black))
                                     .foregroundColor(idx < me.credibility ? .yellow : .gray.opacity(0.6))
                             }
+                        }
+                        if me.credibility == 0 {
+                            Text("📣破产")
+                                .font(.system(size: 8, weight: .black))
+                                .foregroundColor(.pink)
+                        } else if me.credibility >= FactEngine.maxCredibility {
+                            Text("👑金字")
+                                .font(.system(size: 8, weight: .black))
+                                .foregroundColor(.yellow)
                         }
                         if !me.stains.isEmpty {
                             Text("💧\(me.stains.count)")
@@ -1419,6 +1483,27 @@ struct ReplaySummaryView: View {
                         }.joined(separator: "、"))
                             .font(.callout.bold())
                             .foregroundColor(.red)
+
+                        if !replay.truthChain.isEmpty {
+                            Divider()
+                            Text("🧵 真相事实链回放").font(.caption.bold()).foregroundColor(.cyan)
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(replay.truthChain) { step in
+                                        HStack(alignment: .top, spacing: 5) {
+                                            Text(step.timeText)
+                                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                                .foregroundColor(.gray)
+                                                .frame(width: 34, alignment: .leading)
+                                            Text("\(step.emoji) \(step.summary)")
+                                                .font(.caption2.bold())
+                                                .foregroundColor(step.isContradiction ? .pink : .white)
+                                        }
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: 115)
+                        }
 
                         if !replay.policeCharges.isEmpty {
                             Divider()
